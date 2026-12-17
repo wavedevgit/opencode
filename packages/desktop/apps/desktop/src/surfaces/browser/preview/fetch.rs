@@ -332,18 +332,25 @@ fn dispatch_preview_fetch(
                                                     && end <= we
                                                     && head.content_length.is_none_or(|cl| cl == slice_len)
                                         );
-                                    (ok, head.content_length.or(Some(slice_len)))
+                                    // Always advertise the verified slice length, never the upstream
+                                    // whole-file Content-Length or an unvalidated range header.
+                                    (ok, Some(slice_len))
                                 }
-                                None => (false, head.content_length),
+                                None => (false, None),
                             },
-                            _ => (false, head.content_length),
+                            _ => (false, None),
                         }
                     };
                     let over_cap = effective_len.is_some_and(|n| n > max_bytes);
                     let head_ok = valid_status && !over_cap;
                     is_416 = head_ok && head.status == 416;
                     let mime = sanitize_response_mime(&head.content_type, &mime_hint, prefer_server_mime);
-                    let sent = responder.send_head(req_id, head_ok, head.status, mime, effective_len, head.content_range.clone());
+                    let (effective_len, content_range) = if head_ok {
+                        (effective_len, head.content_range.clone())
+                    } else {
+                        (None, None)
+                    };
+                    let sent = responder.send_head(req_id, head_ok, head.status, mime, effective_len, content_range);
                     accepted = sent && head_ok && !is_416;
                     accepted
                 },

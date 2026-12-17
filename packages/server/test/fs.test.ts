@@ -295,6 +295,22 @@ it.live(
       expect(partialLarge.headers.get("content-length")).toBe(String(sliceEnd - sliceStart + 1))
       const partialLargeReceived = new Uint8Array(yield* Effect.promise(() => partialLarge.arrayBuffer()))
       expect(Buffer.compare(partialLargeReceived, largeBytes.subarray(sliceStart, sliceEnd + 1))).toBe(0)
+
+      const tailBytes = 10_000
+      const tailStart = largeBytes.length - tailBytes
+      const openEnded = yield* request("large.mp4", { headers: { Range: `bytes=${tailStart}-` } })
+      expect(openEnded.status).toBe(206)
+      expect(openEnded.headers.get("content-range")).toBe(`bytes ${tailStart}-${largeBytes.length - 1}/${largeBytes.length}`)
+      expect(openEnded.headers.get("content-length")).toBe(String(tailBytes))
+      const openEndedReceived = new Uint8Array(yield* Effect.promise(() => openEnded.arrayBuffer()))
+      expect(Buffer.compare(openEndedReceived, largeBytes.subarray(tailStart))).toBe(0)
+
+      const suffix = yield* request("large.mp4", { headers: { Range: `bytes=-${tailBytes}` } })
+      expect(suffix.status).toBe(206)
+      expect(suffix.headers.get("content-range")).toBe(`bytes ${tailStart}-${largeBytes.length - 1}/${largeBytes.length}`)
+      expect(suffix.headers.get("content-length")).toBe(String(tailBytes))
+      const suffixReceived = new Uint8Array(yield* Effect.promise(() => suffix.arrayBuffer()))
+      expect(Buffer.compare(suffixReceived, largeBytes.subarray(tailStart))).toBe(0)
     }),
   15_000,
 )

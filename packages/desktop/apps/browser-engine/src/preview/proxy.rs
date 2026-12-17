@@ -39,7 +39,6 @@ pub struct ProxyHead {
     pub mime: String,
     pub charset: Option<String>,
     pub content_length: Option<u64>,
-    pub total_size: Option<u64>,
     pub content_range: Option<String>,
     pub range_start: Option<u64>,
 }
@@ -202,9 +201,10 @@ fn validate_head(h: HeadInput<'_>, max_bytes: u64) -> Option<(ProxyHead, RangeSl
     }
     let (mut eff_status, mut eff_cl, mut eff_cr) = (h.status, h.content_length, h.content_range);
     let (mut skip_remaining, mut remaining_to_deliver) = (0u64, None);
-    let (total_size, range_start) = if h.is_artifact {
+    let range_start = if h.is_artifact {
         // Upstream `serve.ts:25`: artifacts require strictly 200 OK.
-        (h.status == 200).then_some((h.content_length, None))?
+        if h.status != 200 { return None; }
+        None
     } else {
         match h.status {
             200 if h.requested_range.is_some() => {
@@ -217,16 +217,16 @@ fn validate_head(h: HeadInput<'_>, max_bytes: u64) -> Option<(ProxyHead, RangeSl
                         if !h.head_only {
                             (skip_remaining, remaining_to_deliver) = (start, Some(length));
                         }
-                        (Some(total), Some(start))
+                        Some(start)
                     }
                     RangeSpec::Unsatisfiable { content_range } => {
                         (eff_status, eff_cl, eff_cr) = (416, Some(0), Some(content_range));
-                        (Some(0), None)
+                        None
                     }
-                    RangeSpec::Full { .. } => (Some(total), None),
+                    RangeSpec::Full { .. } => None,
                 }
             }
-            200 => (h.content_length, None),
+            200 => None,
             206 if h.requested_range.is_some() => {
                 let (start, end, total) =
                     parse_content_range(eff_cr.as_deref()).filter(|t| t.2 <= max_bytes)?;
@@ -242,9 +242,9 @@ fn validate_head(h: HeadInput<'_>, max_bytes: u64) -> Option<(ProxyHead, RangeSl
                 if !h.head_only {
                     remaining_to_deliver = Some(slice_len);
                 }
-                (Some(total), Some(start))
+                Some(start)
             }
-            416 if h.requested_range.is_some() => (Some(0), None),
+            416 if h.requested_range.is_some() => None,
             _ => return None,
         }
     };
@@ -257,7 +257,7 @@ fn validate_head(h: HeadInput<'_>, max_bytes: u64) -> Option<(ProxyHead, RangeSl
     };
     Some((
         ProxyHead {
-            status: eff_status, mime, charset, content_length: eff_cl, total_size,
+            status: eff_status, mime, charset, content_length: eff_cl,
             content_range: eff_cr, range_start,
         },
         RangeSlicer {
@@ -394,8 +394,9 @@ fn step_proxy(phase: &mut ProxyPhase, event: ProxyEvent<'_>, max_bytes: u64, rev
                     s.slicer.skipped_initial = true;
                     ProxyEffects::sync(1, bytes_to_skip)
                 }
-                // On a `200 OK` response, actually discard `want` bytes from buffered & incoming
-                // chunks so CEF never receives offset-0 bytes when skipping to an offset.
+                // On a plain `200 OK` response (for example an artifact request carrying a
+                // Range header that was not normalized), discard `want` bytes from buffered and
+                // incoming chunks so CEF never receives offset-0 bytes when skipping to an offset.
                 200 if s.slicer.skip_remaining.saturating_add(want) <= max_bytes => {
                     let available = if s.eof.is_some() {
                         Some(s.buffer.queued_bytes as u64)

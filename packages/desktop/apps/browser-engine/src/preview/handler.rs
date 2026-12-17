@@ -195,6 +195,7 @@ struct LocalHead {
     charset: Option<&'static str>,
     file_size: u64,
     advertised_len: u64,
+    range_start: u64,
     content_range: Option<String>,
     head_only: bool,
 }
@@ -237,7 +238,7 @@ enum LocalEffect {
     Open(Box<LocalOpenSpec>),
     OpenResult { ok: bool, notify_denied: bool },
     Skip { file: File, next_offset: u64, skip: u64 },
-    Read { file: File, buf: Vec<u8>, want: usize },
+    Read { file: File, buf: Vec<u8>, want: usize, seek_to: Option<u64> },
     Sync(i64, i32),
 }
 
@@ -263,15 +264,18 @@ fn step_local(phase: &mut LocalPhase, event: LocalEvent, revoked: bool) -> Local
                 if revoked || !matches!(phase, LocalPhase::Opening) {
                     return LocalEffect::OpenResult { ok: false, notify_denied: false };
                 }
-                let (status, content_range, advertised_len) =
+                let (status, content_range, advertised_len, range_start) =
                     match parse_range(range_header.as_deref(), size) {
-                        RangeSpec::Full { length } => (200, None, length),
-                        RangeSpec::Partial { length, content_range, .. } => (206, Some(content_range), length),
-                        RangeSpec::Unsatisfiable { content_range } => (416, Some(content_range), 0),
+                        RangeSpec::Full { length } => (200, None, length, 0),
+                        RangeSpec::Partial { start, length, content_range, .. } => {
+                            (206, Some(content_range), length, start)
+                        }
+                        RangeSpec::Unsatisfiable { content_range } => (416, Some(content_range), 0, 0),
                     };
                 let (mime, charset) = mime_for_path(&verified_rel);
                 let head = LocalHead {
-                    status, mime, charset, file_size: size, advertised_len, content_range, head_only,
+                    status, mime, charset, file_size: size, advertised_len, range_start,
+                    content_range, head_only,
                 };
                 let body = (!head_only && status != 416)
                     .then_some(LocalReader { file: Some(file), buf: Vec::new(), offset: 0, remaining: advertised_len });
@@ -311,6 +315,7 @@ fn step_local(phase: &mut LocalPhase, event: LocalEvent, revoked: bool) -> Local
                 LocalPhase::Canceled => LocalEffect::Sync(-2, 0),
                 LocalPhase::Ready(r) => {
                     if r.head.head_only || r.head.status == 416 { return LocalEffect::Sync(0, 0); }
+                    let range_start = r.head.range_start;
                     let Some(body) = r.body.as_mut() else { return LocalEffect::Sync(0, 0) };
                     if body.remaining == 0 {
                         body.file = None;
@@ -318,10 +323,16 @@ fn step_local(phase: &mut LocalPhase, event: LocalEvent, revoked: bool) -> Local
                         body.buf.shrink_to_fit();
                         return LocalEffect::Sync(0, 0);
                     }
+                    // CEF skips to a nonzero range start explicitly for bounded/open-ended requests,
+                    // but cannot for suffix ranges (`bytes=-N`) because it does not know the file size.
+                    let seek_to = (body.offset < range_start).then(|| {
+                        body.offset = range_start;
+                        range_start
+                    });
                     let want = max_len.min(body.remaining).min(LOCAL_READ_CHUNK_MAX as u64) as usize;
                     let Some(file) = body.file.take() else { return LocalEffect::Sync(-2, 0) };
                     let buf = std::mem::take(&mut body.buf);
-                    LocalEffect::Read { file, buf, want }
+                    LocalEffect::Read { file, buf, want, seek_to }
                 }
                 LocalPhase::Pending(_) | LocalPhase::Opening | LocalPhase::Failed => LocalEffect::Sync(0, 0),
             }
@@ -437,14 +448,13 @@ wrap_resource_handler! {
             let phase = self.state.lock().unwrap();
             let meta = match &*phase {
                 LocalPhase::Ready(r) => {
-                    // Report full file length on 200/206 so CEF's Range bounds check matches the
-                    // file; `read()` immediately returns 0 on HEAD / 416.
+                    // CEF uses `response_length` as Content-Length when the request has an
+                    // open-ended or suffix range (no explicit end), so it must equal the
+                    // advertised slice length rather than the full file size.
                     let len = if r.head.status == 416 {
                         0
-                    } else if r.head.head_only {
-                        i64::try_from(r.head.advertised_len).unwrap_or(0)
                     } else {
-                        i64::try_from(r.head.file_size).unwrap_or(-1)
+                        i64::try_from(r.head.advertised_len).unwrap_or(-1)
                     };
                     Some(ResponseMeta {
                         status: r.head.status, mime: r.head.mime, charset: r.head.charset,
@@ -496,9 +506,9 @@ wrap_resource_handler! {
                 *out_n = if self.grant.is_revoked() { -2 } else { 0 };
                 return 0;
             }
-            let (file, buf, want) = match step_local_locked(&self.state, LocalEvent::BeginRead(bytes_to_read as u64), false) {
+            let (file, buf, want, seek_to) = match step_local_locked(&self.state, LocalEvent::BeginRead(bytes_to_read as u64), false) {
                 LocalEffect::Sync(bytes, ret) => { *out_n = bytes as i32; return ret; }
-                LocalEffect::Read { file, buf, want } => (file, buf, want),
+                LocalEffect::Read { file, buf, want, seek_to } => (file, buf, want, seek_to),
                 _ => { *out_n = 0; return 0; }
             };
             let Some(cb) = callback.cloned() else { *out_n = -2; return 0; };
@@ -511,11 +521,18 @@ wrap_resource_handler! {
                     if buf.len() < want {
                         buf.resize(want, 0);
                     }
-                    let res = loop {
-                        match file.read(&mut buf[..want]) {
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            other => break other,
-                        }
+                    let seek_res = match seek_to {
+                        Some(offset) => file.seek(SeekFrom::Start(offset)).map(|_| ()),
+                        None => Ok(()),
+                    };
+                    let res = match seek_res {
+                        Err(e) => Err(e),
+                        Ok(()) => loop {
+                            match file.read(&mut buf[..want]) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                other => break other,
+                            }
+                        },
                     };
                     // Hold `state` mutex across the `data_out` copy inside `step_local` so `cancel()`
                     // cannot return to CEF until any in-flight write finishes (zero UAF risk).
@@ -561,12 +578,11 @@ wrap_resource_handler! {
         ) {
             self.proxy.with_head(|head| {
                 let meta = head.map(|h| {
-                    // On 206 Partial Content, report the total resource size (`total_size` parsed
-                    // from `Content-Range`) so CEF's `StreamReaderURLLoader` bounds check passes.
+                    // CEF uses `response_length` as Content-Length when the request has an
+                    // open-ended or suffix range (no explicit end), so it must equal the
+                    // advertised body length rather than the full resource size.
                     let len = if h.status == 416 {
                         0
-                    } else if h.status == 206 {
-                        h.total_size.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1)
                     } else {
                         h.content_length.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1)
                     };
