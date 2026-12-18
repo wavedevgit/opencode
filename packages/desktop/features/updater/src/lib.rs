@@ -114,9 +114,9 @@ const DEFAULT_BUILD: BuildInfo = BuildInfo {
     version: "0.0.0",
     commit: None,
     product_name: match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
-        Some(ch) if matches!(ch.as_bytes(), b"stable") => "OpenCode",
-        Some(ch) if matches!(ch.as_bytes(), b"beta") => "OpenCode (Rune) Beta",
-        _ => "OpenCode Dev",
+        Some(ch) if matches!(ch.as_bytes(), b"stable") => "OpenCode Enhanced",
+        Some(ch) if matches!(ch.as_bytes(), b"beta") => "OpenCode Enhanced Beta",
+        _ => "OpenCode Enhanced Dev",
     },
 };
 

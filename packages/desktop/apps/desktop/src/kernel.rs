@@ -241,6 +241,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::dictation::DictationFeature);
     b.with_feature(&crate::files::FilesFeature);
     b.with_feature(&crate::find::FindFeature);
+    b.with_feature(&crate::auto_resume::AutoResumeFeature);
     b.with_feature(&crate::free_limit::FreeLimitFeature);
     b.with_feature(&crate::go_limit::GoLimitFeature);
     b.with_feature(&crate::location_missing::LocationMissingFeature);
@@ -261,6 +262,8 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::review::ReviewFeature);
     b.with_feature(&crate::session_menu::SessionMenuFeature);
     b.with_feature(&crate::settings::SettingsFeature);
+    b.with_feature(&crate::dialogs::enhancements::EnhancementsFeature);
+    b.with_feature(&crate::dialogs::usage::UsageFeature);
     b.with_feature(&crate::background_notice::BackgroundNoticeFeature);
     b.with_feature(&crate::subagents::SubagentsFeature);
     b.with_feature(&crate::switcher::SwitcherFeature);

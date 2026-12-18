@@ -23,7 +23,7 @@ const NAV_FADE: rune::Anim = opencode_ui::style::INSTANT;
 
 /// `RootSettings`'s groups: client preferences, server pages, plugin pages and about.
 pub fn groups(s: &dyn SettingsHost) -> Vec<Vec<Page>> {
-    let client = vec![Page::General, Page::Appearance, Page::Notifications, Page::Shortcuts];
+    let client = vec![Page::General, Page::Appearance, Page::Notifications, Page::Shortcuts, Page::Enhancements];
     let mut server = vec![Page::Providers, Page::Models];
     if s.settings().model_roles() {
         server.push(Page::Roles);
@@ -31,7 +31,7 @@ pub fn groups(s: &dyn SettingsHost) -> Vec<Vec<Page>> {
     if s.env_secrets_flag(&s.settings_pages().server.key) == Some(true) {
         server.push(Page::Secrets);
     }
-    server.extend([Page::Extensions, Page::Projects, Page::Worktrees, Page::Servers]);
+    server.extend([Page::Usage, Page::Extensions, Page::Projects, Page::Worktrees, Page::Servers]);
     let mut plugins = Vec::new();
     let mut last = Vec::new();
     for p in s.plugin_pages() {
@@ -211,6 +211,10 @@ fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page) -> u64 {
         )
             .hash(&mut h),
         Page::Experimental => opencode_ui::keymap::overrides::version().hash(&mut h),
+        Page::Enhancements => {
+            (s.enhancements_status(), s.enhancements_servers_revision(), s.ponytail_status()).hash(&mut h)
+        }
+        Page::Usage => (s.usage_revision(&s.settings_pages().server.key), s.settings_pages().usage_tab).hash(&mut h),
         Page::About => {
             let info = s.about_info();
             (

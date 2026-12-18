@@ -457,7 +457,7 @@ pub(in crate::shell::view) fn composer_dock_hash(
         session_view::style::dock_w().to_bits(),
         composer_surfaces_ver,
         (is_child, missing, free_limited, session_chrome, queue_key, body_hash),
-        (crate::go_limit::dock_stamp(s), pending_stamp, selected_badge),
+        (crate::go_limit::dock_stamp(s), crate::auto_resume::dock_stamp(s), pending_stamp, selected_badge),
     );
     let mut h = DefaultHasher::new();
     inputs.hash(&mut h);
@@ -511,7 +511,7 @@ pub(in crate::shell::view) fn composer_dock_with(
         } else {
             // A session whose folder is gone shows its card in the composer's place, and nothing
             // over it (`region.tsx`: `above` hides while `missing()`).
-            let (queue, go_tray) = match rune::Tracked::untracked(&s.route) {
+            let (queue, go_tray, auto_resume_bar) = match rune::Tracked::untracked(&s.route) {
                 Route::Session { id, .. } if !missing => (
                     Some(
                         col()
@@ -522,8 +522,9 @@ pub(in crate::shell::view) fn composer_dock_with(
                             .child(crate::queue::panel(s, p, id, s.busy(id))),
                     ),
                     crate::go_limit::tray(s, p, id),
+                    crate::auto_resume::bar(s, p, id),
                 ),
-                _ => (None, None),
+                _ => (None, None, None),
             };
             let body = if missing {
                 crate::location_missing::panel(s, p)
@@ -563,6 +564,7 @@ pub(in crate::shell::view) fn composer_dock_with(
                 .children(queue)
                 .children(go_tray)
                 .children(free_limited.then(|| crate::free_limit::panel(p).mb(8.0)))
+                .children(auto_resume_bar)
                 .child(body)
         };
         col().transition(Transition::none()).w_full().child(inner)

@@ -471,12 +471,11 @@ module.exports = plugin.defineWindow((ctx) => {
         }
 
         commandReg = ctx.AddCommand({
-            id: "view",
+            id: "console-view",
             title: I18n.T("command.usage.view"),
             description: I18n.T("command.usage.view.description"),
             order: PALETTE_ORDER,
-            slash: { name: "usage" },
-            enabled: () => Composer.Active() || Server.IsLive(),
+            enabled: () => false,
             run: () => {
                 openDialog();
             },

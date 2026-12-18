@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 BIN=${1:-../../target/release/opencode-desktop}
 shift || true
 test -x "$BIN" || { echo "no binary at $BIN (build with: cargo build --release -p opencode-desktop)" >&2; exit 1; }
-APP_NAME=${OPENCODE_RUNE_APP_NAME:-OpenCode Dev}
+APP_NAME=${OPENCODE_RUNE_APP_NAME:-OpenCode Enhanced Dev}
 BUNDLE_ID=${OPENCODE_RUNE_BUNDLE_ID:-ai.opencode.desktop.local}
 # shellcheck disable=SC2086
 exec ../../scripts/mac-app --name "$APP_NAME" --id "$BUNDLE_ID" --exe opencode-desktop \

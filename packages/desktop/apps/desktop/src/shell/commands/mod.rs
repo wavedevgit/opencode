@@ -374,6 +374,23 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
         .bind_id(Bind::TabCloseSession.id())
         .when(|s| s.current_tab().is_some()),
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    b.add_command(
+        CommandEntry::<App>::from_key(
+            "tab.popOut",
+            opencode_i18n::key!("rune.command.tab.popOut"),
+            order::TAB_POP_OUT,
+            |s, tx| {
+                if let Some(uid) = s.current_tab() {
+                    s.pop_out_tab(&uid, tx);
+                }
+            },
+        )
+        .describe(opencode_i18n::key!("rune.command.tab.popOut.description"))
+        .section("general")
+        .keybind("mod+alt+m")
+        .when(|s| s.current_tab().is_some_and(|uid| s.can_pop_out_tab(&uid))),
+    );
     b.add_command(
         CommandEntry::<App>::from_key("reopen-tab", opencode_i18n::key!("command.tab.reopenClosed"), order::REOPEN_TAB, |s, tx| {
             s.reopen_tab(tx);

@@ -6,6 +6,7 @@
 
 pub mod inventory;
 pub mod switcher;
+pub mod tailscale;
 pub mod unavailable;
 
 use std::collections::HashMap;
@@ -35,10 +36,11 @@ use inventory::{Kind, Server};
 const META: rune::TextStyle = rune::TextStyle::new(11.0, 440.0).lh(14.0);
 const HIDDEN_BADGE: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(14.0);
 
-/// What the page read: each server's shells and its global config's choice.
+/// What the page read: each server's shells, its global config's choice, and Tailscale status.
 #[derive(Default)]
 pub struct State {
     pub shells: HashMap<ServerKey, Shells>,
+    pub tailscale: HashMap<ServerKey, tailscale::State>,
 }
 
 /// One server's shells (`ConfigShellOption`: path, name, acceptable) and its configured one.
@@ -82,8 +84,15 @@ pub fn load(s: &mut dyn SettingsHost) {
     for key in keys {
         s.spawn_job(SettingsJob::ForServer {
             server: key.clone(),
-            request: SettingsRequest::LoadServerShells { key },
+            request: SettingsRequest::LoadServerShells { key: key.clone() },
         });
+        let entry = s.settings_pages_mut().servers.tailscale.entry(key.clone()).or_default();
+        if matches!(tailscale::step(entry, tailscale::Event::LoadRequested), tailscale::Effect::FetchStatus) {
+            s.spawn_job(SettingsJob::ForServer {
+                server: key.clone(),
+                request: SettingsRequest::LoadTailscaleStatus { key },
+            });
+        }
     }
 }
 
@@ -261,10 +270,13 @@ fn build_add_server_menu(items: Vec<(String, String)>) -> Menu {
 }
 
 #[inline(never)]
-fn servers_single_sections(p: &Pal, conn_row: El, shell_rows: Option<Vec<El>>) -> Vec<El> {
+fn servers_single_sections(p: &Pal, conn_row: El, shell_rows: Option<Vec<El>>, tailscale_section: Option<El>) -> Vec<El> {
     let mut out = vec![super::section(p, "settings-server-connection", Some(t!("settings.server.section.connection")), card(p, vec![conn_row]))];
     if let Some(rows) = shell_rows {
         out.push(super::section(p, "settings-server-preferences", Some(t!("settings.tab.preferences")), list(p, "settings-server-preferences-list", rows)));
+    }
+    if let Some(ts) = tailscale_section {
+        out.push(ts);
     }
     out
 }
@@ -302,17 +314,28 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let sections = if single {
         match servers.first() {
             Some(own) => {
+                let ready = own.availability.pages_connection().is_some();
                 let conn = connection_row(s, p, own, false);
-                let shells = own.availability.pages_connection().is_some().then(|| shell_row(s, p, own, "settings-shell"));
-                servers_single_sections(p, conn, shells)
+                let shells = ready.then(|| shell_row(s, p, own, "settings-shell"));
+                let ts = ready.then(|| tailscale::section(s, p, &own.key));
+                servers_single_sections(p, conn, shells, ts)
             }
             None => Vec::new(),
         }
     } else {
-        servers.iter().map(|server| {
+        let mut out: Vec<El> = servers.iter().map(|server| {
             let ready = server.availability.pages_connection().is_some();
             servers_multi_card(s, p, server, ready, connection_row(s, p, server, ready))
-        }).collect()
+        }).collect();
+        let selected = &s.settings_pages().server.key;
+        if let Some(active) = servers
+            .iter()
+            .find(|srv| srv.key == *selected && srv.availability.pages_connection().is_some())
+            .or_else(|| servers.iter().find(|srv| srv.availability.pages_connection().is_some()))
+        {
+            out.push(tailscale::section(s, p, &active.key));
+        }
+        out
     };
     servers_page_frame(s, p, single, add, sections)
 }

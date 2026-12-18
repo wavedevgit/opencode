@@ -7,7 +7,7 @@ set -uo pipefail
 export PATH="$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-APP_NAME=${OPENCODE_RUNE_APP_NAME:-OpenCode Dev}
+APP_NAME=${OPENCODE_RUNE_APP_NAME:-OpenCode Enhanced Dev}
 APP="$HOME/Applications/$APP_NAME.app"
 INSTALLED="$APP/Contents/MacOS/opencode-desktop"
 STAMP="$HOME/.cache/opencode-rune-build-sha"

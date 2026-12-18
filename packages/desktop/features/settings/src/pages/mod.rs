@@ -5,6 +5,7 @@
 pub mod about;
 pub mod appearance;
 pub mod console_link;
+pub mod enhancements;
 pub mod experimental;
 pub mod extensions;
 pub mod general;
@@ -25,6 +26,8 @@ pub mod sidebar_nav;
 pub mod theme_picker;
 
 pub mod timeline;
+pub mod usage;
+pub mod usage_tokens;
 pub mod worktrees;
 
 use opencode_i18n::t;
@@ -60,6 +63,8 @@ pub struct State {
     /// Whether the OpenCode Console workspace provider list is expanded on Providers.
     pub console_expanded: bool,
     pub tab: ExtensionsTab,
+    /// Active tab on Settings › Usage (Quotas vs Token Usage).
+    pub usage_tab: usage::UsageTab,
     /// Server-wide Extensions page state (plugins, skills, Console sources, plugin update machine).
     pub extensions: extensions::State,
     /// The Connected row whose account menu, options or rename field is open on Providers.
@@ -171,6 +176,13 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         }
         Page::Extensions => {
             extensions::load(host);
+        }
+        Page::Enhancements => {
+            extensions::load(host);
+            host.load_enhancements_servers();
+        }
+        Page::Usage => {
+            usage::load(host);
         }
         Page::Appearance => {
             let fields = appearance::Fields::from(host.settings());
@@ -707,7 +719,7 @@ pub(crate) fn resolved_page(s: &dyn SettingsHost) -> Page {
 /// Whether `page` embeds plugin-contributed surfaces whose internal revisions live outside
 /// `SettingsHost`'s tracked cells (`General`, `Servers`, `Extensions`, `Plugin`).
 pub(crate) fn page_uses_plugin_surfaces(page: &Page) -> bool {
-    matches!(page, Page::General | Page::Servers | Page::Extensions | Page::Plugin(_))
+    matches!(page, Page::General | Page::Servers | Page::Extensions | Page::Enhancements | Page::Plugin(_))
 }
 
 #[inline(never)]
@@ -721,6 +733,7 @@ fn unavailable_page_meta(s: &dyn SettingsHost, page: &Page) -> Option<(&'static 
         Page::Roles => ("settings-roles-page", t!("settings.roles.title"), t!("settings.roles.description")),
         Page::Secrets => ("settings-secrets-page", t!("settings.secrets.title"), t!("settings.secrets.description")),
         Page::Extensions => ("settings-extensions-page", t!("settings.tab.extensions"), t!("settings.extensions.description")),
+        Page::Usage => ("settings-usage-page", "Usage", "Live read-only quotas, balances, plans, and pricing across your connected accounts."),
         Page::Worktrees => ("settings-workspaces-page", t!("settings.tab.workspaces"), t!("settings.workspaces.description")),
         _ => ("settings-projects-page", t!("settings.projects.title"), t!("settings.projects.description")),
     })
@@ -739,6 +752,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         Page::Roles => roles::view(s, p),
         Page::Secrets => secrets::view(s, p),
         Page::Extensions => extensions::view(s, p),
+        Page::Usage => usage::view(s, p),
         Page::Projects => projects::view(s, p),
         Page::Worktrees => worktrees::view(s, p),
         Page::General => general::view(s, p),
@@ -747,6 +761,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         Page::Shortcuts => shortcuts::view(s, p),
         Page::Servers => servers::view(s, p),
         Page::Experimental => experimental::view(s, p),
+        Page::Enhancements => enhancements::view(s, p),
         Page::About => about::view(s, p),
         Page::Plugin(id) => plugin_page(s, p, id),
         Page::Project(dir, tab) => project::view(s, p, dir, *tab),

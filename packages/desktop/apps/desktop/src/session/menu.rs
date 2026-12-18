@@ -202,10 +202,23 @@ impl SessionMenuHost for App {
             out = lead;
         }
         out.extend(snooze);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.tab(uid).is_some() {
+            out.push(crate::session_menu::Line::Extra(
+                opencode_ui::popup::Item::new("window:pop-out", opencode_i18n::t!("rune.tabs.moveToNewWindow"))
+                    .icon(&rune_theme_opencode::icons::SQUARE_ARROW_TOP_RIGHT)
+                    .enabled(self.can_pop_out_tab(uid)),
+            ));
+        }
         out
     }
 
     fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, tx: &mut Tx) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if menu_id == "window:pop-out" {
+            self.pop_out_tab(uid, tx);
+            return true;
+        }
         if crate::tabs::snooze::run_menu(self, uid, menu_id, tx) {
             return true;
         }

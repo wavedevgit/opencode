@@ -203,6 +203,7 @@ impl App {
         // Held, not dropped, while the session still opens (`submit.rs`).
         if clear_draft && self.hold_submit(mode) { return; }
         crate::free_limit::on_send(self);
+        crate::auto_resume::on_send(self);
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
             if clear_draft {
                 self.flush_pending_draft();

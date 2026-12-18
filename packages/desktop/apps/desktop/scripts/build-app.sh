@@ -63,7 +63,7 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 # Squirrel.framework ShipIt relaunch shim for the one-time Electron -> Rune cutover.
 case "$OPENCODE_RUNE_BUILD_CHANNEL" in
   stable)
-    PRODUCT_NAME=OpenCode
+    PRODUCT_NAME="OpenCode Enhanced"
     DEFAULT_EXE_NAME=OpenCode
     DEFAULT_BUNDLE_ID=ai.opencode.desktop
     DEFAULT_URL_SCHEME=opencode
@@ -72,7 +72,7 @@ case "$OPENCODE_RUNE_BUILD_CHANNEL" in
     DEFAULT_LEGACY_MACOS_TRAMPOLINE=0
     ;;
   dev)
-    PRODUCT_NAME="OpenCode Dev"
+    PRODUCT_NAME="OpenCode Enhanced Dev"
     DEFAULT_EXE_NAME="OpenCode Dev"
     DEFAULT_BUNDLE_ID=ai.opencode.desktop.dev
     DEFAULT_URL_SCHEME=opencode
@@ -81,7 +81,7 @@ case "$OPENCODE_RUNE_BUILD_CHANNEL" in
     DEFAULT_LEGACY_MACOS_TRAMPOLINE=1
     ;;
   beta)
-    PRODUCT_NAME="OpenCode (Rune) Beta"
+    PRODUCT_NAME="OpenCode Enhanced Beta"
     DEFAULT_EXE_NAME=opencode-desktop
     DEFAULT_BUNDLE_ID=anomaly.opencode-rune.beta
     DEFAULT_URL_SCHEME=opencode-rune-beta
@@ -90,7 +90,7 @@ case "$OPENCODE_RUNE_BUILD_CHANNEL" in
     DEFAULT_LEGACY_MACOS_TRAMPOLINE=0
     ;;
   *)
-    PRODUCT_NAME="OpenCode Dev"
+    PRODUCT_NAME="OpenCode Enhanced Dev"
     DEFAULT_EXE_NAME=opencode-desktop
     DEFAULT_BUNDLE_ID=ai.opencode.desktop.local
     DEFAULT_URL_SCHEME=opencode-local

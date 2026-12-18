@@ -38,9 +38,9 @@ pub fn side_by_side(channel: Option<&str>) -> Option<&'static str> {
 /// The name a build of `channel` shows when its title isn't set.
 pub fn default_name(channel: Option<&str>) -> &'static str {
     match side_by_side(channel) {
-        Some("stable") => "OpenCode",
-        Some(_) => "OpenCode (Rune) Beta",
-        None => "OpenCode Dev",
+        Some("stable") => "OpenCode Enhanced",
+        Some(_) => "OpenCode Enhanced Beta",
+        None => "OpenCode Enhanced Dev",
     }
 }
 

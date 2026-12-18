@@ -18,7 +18,7 @@ use crate::pages::project::Field as ProjectField;
 use crate::pages::project_extensions::{Lsp, SkillPairs, configured_lsps_entries};
 use crate::pages::roles::{Snapshot as AgentModelsSnapshot, parse_global_agent_models_bytes};
 use crate::pages::secrets;
-use crate::pages::servers::{parse_global_shell_bytes, parse_shells_bytes};
+use crate::pages::servers::{parse_global_shell_bytes, parse_shells_bytes, tailscale};
 use crate::pages::worktrees::{self, Inspection, Skip, Target};
 
 /// Background server request dispatched by [`SettingsHost::spawn_job`].
@@ -101,11 +101,9 @@ pub enum SettingsRequest {
     LoadServerShells {
         key: ServerKey,
     },
-    SetServerShell {
-        key: ServerKey,
-        value: String,
-        previous: String,
-    },
+    SetServerShell { key: ServerKey, value: String, previous: String },
+    LoadTailscaleStatus { key: ServerKey },
+    SetTailscaleExpose { key: ServerKey, enabled: bool },
     SetMcpApps {
         key: ServerKey,
         value: bool,
@@ -251,11 +249,9 @@ pub enum SettingsReply {
         list: Option<Vec<(String, String, bool)>>,
         current: Option<String>,
     },
-    ServerShellSaved {
-        key: ServerKey,
-        previous: String,
-        failed: Option<WireError>,
-    },
+    ServerShellSaved { key: ServerKey, previous: String, failed: Option<WireError> },
+    TailscaleStatusLoaded { key: ServerKey, result: tailscale::FetchOutcome },
+    TailscaleExposeSettled { key: ServerKey, result: Result<tailscale::Status, String> },
     McpAppsSaved {
         key: ServerKey,
         value: bool,
@@ -470,6 +466,8 @@ pub async fn execute_request(srv: &Server, request: SettingsRequest) -> Settings
             let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).await.err();
             SettingsReply::ServerShellSaved { key, previous, failed }
         }
+        SettingsRequest::LoadTailscaleStatus { key } => SettingsReply::TailscaleStatusLoaded { key, result: tailscale::fetch_status(srv).await },
+        SettingsRequest::SetTailscaleExpose { key, enabled } => SettingsReply::TailscaleExposeSettled { key, result: tailscale::set_expose(srv, enabled).await },
         SettingsRequest::SetMcpApps { key, value } => {
             let outcome = if let Err(e) = srv.write(
                 "PATCH",
@@ -745,6 +743,8 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
             }
         }
         SettingsReply::SecretsLoaded { server, result } => secrets::apply_loaded(host, server, result, tx),
+        SettingsReply::TailscaleStatusLoaded { key, result } => tailscale::dispatch(host, &key, tailscale::Event::Loaded(result), tx),
+        SettingsReply::TailscaleExposeSettled { key, result } => tailscale::dispatch(host, &key, tailscale::Event::Toggled(result), tx),
         SettingsReply::SecretSaved { server, rotate, name, result } => secrets::apply_saved(host, server, rotate, name, result, tx),
         SettingsReply::SecretRemoved { server, key, name, result } => secrets::apply_removed(host, server, key, name, result, tx),
         SettingsReply::WorktreeInspected { attempt, inspection } => {

@@ -173,6 +173,63 @@ impl SettingsHost for App {
     }
     fn is_copied(&self, key: &str) -> bool { App::copied(self, key) }
     fn mark_copied(&mut self, key: &str, tx: &mut Tx) { App::mark_copied(self, key, tx); }
+    fn enhancements_status(&self) -> pages::enhancements::EnhancementsStatus {
+        crate::dialogs::enhancements::status(self)
+    }
+    fn enhancements_servers(&self) -> Vec<pages::enhancements::ServerEnhancementsState> {
+        crate::dialogs::enhancements::servers::list(self)
+    }
+    fn enhancements_selected_server(&self) -> Option<ServerKey> {
+        crate::dialogs::enhancements::servers::selected(self)
+    }
+    fn select_enhancements_server(&mut self, server: &ServerKey, tx: &mut Tx) {
+        crate::dialogs::enhancements::servers::select(self, server, tx);
+    }
+    fn enhancements_servers_revision(&self) -> u64 {
+        crate::dialogs::enhancements::servers::revision(self)
+    }
+    fn recheck_enhancements_plugin(&mut self, tx: &mut Tx) {
+        crate::dialogs::enhancements::recheck(self, tx);
+    }
+    fn install_enhancements_plugin(&mut self, tx: &mut Tx) {
+        crate::dialogs::enhancements::install(self, tx);
+    }
+    fn recheck_enhancements_server(&mut self, server: &ServerKey, _tx: &mut Tx) {
+        crate::dialogs::enhancements::servers::refresh_one(self, server);
+    }
+    fn install_enhancements_server(&mut self, server: &ServerKey, _tx: &mut Tx) {
+        crate::dialogs::enhancements::servers::install_one(self, server);
+    }
+    fn load_enhancements_servers(&mut self) {
+        crate::dialogs::enhancements::servers::refresh_all(self);
+    }
+    fn ponytail_status(&self) -> pages::enhancements::PonytailStatus {
+        crate::dialogs::enhancements::ponytail::status(self)
+    }
+    fn recheck_ponytail_skill(&mut self, tx: &mut Tx) {
+        crate::dialogs::enhancements::ponytail::recheck(self, tx);
+    }
+    fn install_ponytail_skill(&mut self, tx: &mut Tx) {
+        crate::dialogs::enhancements::ponytail::install(self, tx);
+    }
+    fn recheck_ponytail_server(&mut self, server: &ServerKey, tx: &mut Tx) {
+        crate::dialogs::enhancements::servers::recheck_ponytail_one(self, server, tx);
+    }
+    fn install_ponytail_server(&mut self, server: &ServerKey, tx: &mut Tx) {
+        crate::dialogs::enhancements::servers::install_ponytail_one(self, server, tx);
+    }
+    fn usage_snapshot(&self, server: &ServerKey) -> pages::usage::UsageSnapshot {
+        crate::dialogs::usage::snapshot(self, server)
+    }
+    fn usage_revision(&self, server: &ServerKey) -> u64 {
+        crate::dialogs::usage::revision(self, server)
+    }
+    fn usage_now_ms(&self) -> i64 {
+        crate::dialogs::usage::now_ms()
+    }
+    fn refresh_usage(&mut self, server: &ServerKey) {
+        crate::dialogs::usage::refresh(self, server);
+    }
     crate::kernel::forward_self_to!(crate::servers::registry =>
         fn server_is_hidden(&self, key: &ServerKey) -> bool = is_hidden;
         fn server_can_hide(&self, key: &ServerKey) -> bool = can_hide;

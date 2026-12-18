@@ -248,6 +248,42 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
 
     // ── MCP & Extensions ──────────────────────────────────────────────────────────────────────
 
+    fn enhancements_status(&self) -> crate::pages::enhancements::EnhancementsStatus {
+        crate::pages::enhancements::EnhancementsStatus::Missing
+    }
+    fn enhancements_servers(&self) -> Vec<crate::pages::enhancements::ServerEnhancementsState> {
+        Vec::new()
+    }
+    fn enhancements_selected_server(&self) -> Option<ServerKey> {
+        None
+    }
+    fn select_enhancements_server(&mut self, _server: &ServerKey, _tx: &mut Tx) {}
+    fn enhancements_servers_revision(&self) -> u64 {
+        0
+    }
+    fn recheck_enhancements_plugin(&mut self, _tx: &mut Tx) {}
+    fn install_enhancements_plugin(&mut self, _tx: &mut Tx) {}
+    fn recheck_enhancements_server(&mut self, _server: &ServerKey, _tx: &mut Tx) {}
+    fn install_enhancements_server(&mut self, _server: &ServerKey, _tx: &mut Tx) {}
+    fn load_enhancements_servers(&mut self) {}
+    fn ponytail_status(&self) -> crate::pages::enhancements::PonytailStatus {
+        crate::pages::enhancements::PonytailStatus::Missing { error: None }
+    }
+    fn recheck_ponytail_skill(&mut self, _tx: &mut Tx) {}
+    fn install_ponytail_skill(&mut self, _tx: &mut Tx) {}
+    fn recheck_ponytail_server(&mut self, _server: &ServerKey, _tx: &mut Tx) {}
+    fn install_ponytail_server(&mut self, _server: &ServerKey, _tx: &mut Tx) {}
+    fn usage_snapshot(&self, _server: &ServerKey) -> crate::pages::usage::UsageSnapshot {
+        crate::pages::usage::UsageSnapshot::default()
+    }
+    fn usage_revision(&self, _server: &ServerKey) -> u64 {
+        0
+    }
+    fn usage_now_ms(&self) -> i64 {
+        0
+    }
+    fn refresh_usage(&mut self, _server: &ServerKey) {}
+
     fn sync_mcp(&mut self, _dir: &str) {}
     fn mcp_servers(&self, _dir: &str) -> Option<&[McpServer]> {
         None

@@ -1,5 +1,6 @@
 pub mod add_selection;
 pub mod attachments;
+pub mod auto_resume;
 pub mod dictation;
 pub mod dropzone;
 pub mod free_limit;

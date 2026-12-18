@@ -12,7 +12,7 @@ expected="opencode-rune $version (${OPENCODE_RUNE_BUILD_CHANNEL:?})"
 # (packages/desktop/src/main/identity.ts; apps/desktop/src/workspace/lifecycle/launch/boot.rs).
 case $OPENCODE_RUNE_BUILD_CHANNEL in
   stable)
-    app_name=${OPENCODE_RUNE_APP_NAME:-OpenCode}
+    app_name=${OPENCODE_RUNE_APP_NAME:-OpenCode Enhanced}
     wm_class=${OPENCODE_RUNE_BUNDLE_ID:-ai.opencode.desktop}
     icon_assets=$(dirname "$0")/../assets/icon-prod
     slug=opencode
@@ -21,7 +21,7 @@ case $OPENCODE_RUNE_BUILD_CHANNEL in
     compat_relaunch_link=opt/OpenCode/ai.opencode
     ;;
   dev)
-    app_name=${OPENCODE_RUNE_APP_NAME:-OpenCode Dev}
+    app_name=${OPENCODE_RUNE_APP_NAME:-OpenCode Enhanced Dev}
     wm_class=${OPENCODE_RUNE_BUNDLE_ID:-ai.opencode.desktop.dev}
     icon_assets=$(dirname "$0")/../assets/icon-dev
     slug=opencode-dev
@@ -30,7 +30,7 @@ case $OPENCODE_RUNE_BUILD_CHANNEL in
     compat_relaunch_link="opt/OpenCode Dev/ai.opencode.desktop.dev"
     ;;
   beta)
-    app_name=${OPENCODE_RUNE_APP_NAME:-OpenCode (Rune) Beta}
+    app_name=${OPENCODE_RUNE_APP_NAME:-OpenCode Enhanced Beta}
     wm_class=${OPENCODE_RUNE_BUNDLE_ID:-opencode-rune}
     icon_assets=$(dirname "$0")/../assets/icon
     slug=opencode-rune
@@ -39,7 +39,7 @@ case $OPENCODE_RUNE_BUILD_CHANNEL in
     compat_relaunch_link=
     ;;
   *)
-    app_name=${OPENCODE_RUNE_APP_NAME:-OpenCode Dev}
+    app_name=${OPENCODE_RUNE_APP_NAME:-OpenCode Enhanced Dev}
     wm_class=${OPENCODE_RUNE_BUNDLE_ID:-ai.opencode.desktop.local}
     icon_assets=$(dirname "$0")/../assets/icon-dev
     slug=opencode-dev-local

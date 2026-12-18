@@ -27,6 +27,16 @@ impl crate::App {
 
     #[inline]
     pub(crate) fn tear_back(&mut self) {}
+
+    #[inline]
+    pub(crate) fn can_pop_out_tab(&self, _uid: &str) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(crate) fn pop_out_tab(&mut self, _uid: &str, _tx: &mut rune::Tx) -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -231,6 +241,36 @@ mod native {
         /// one of several, or the only one while another window is open to take it.
         pub(crate) fn can_tear(&self) -> bool {
             self.persists() && (self.tabs.len() > 1 || (self.tabs.len() == 1 && self.other_windows()))
+        }
+
+        /// Whether tab `uid` can be popped out into a new standalone window.
+        /// Requires a persisted multi-window desktop host and at least one other open (non-closing)
+        /// tab so the source window is never left empty.
+        pub(crate) fn can_pop_out_tab(&self, uid: &str) -> bool {
+            self.persists()
+                && !self.window.id.is_empty()
+                && self.tab(uid).is_some_and(|t| !crate::tabs::strip_motion::closing(self, t))
+                && self.tabs.iter().filter(|t| !crate::tabs::strip_motion::closing(self, t)).count() > 1
+        }
+
+        /// Pops tab `uid` (session or draft) out into a new standalone desktop window, preserving
+        /// its server, directory, route, and any unsent composer draft, and removes it from this
+        /// window.
+        pub(crate) fn pop_out_tab(&mut self, uid: &str, tx: &mut Tx) -> bool {
+            if !self.can_pop_out_tab(uid) {
+                return false;
+            }
+            let Some(tab) = self.tab(uid).cloned() else {
+                return false;
+            };
+            self.tear_back();
+            self.leave_session_queue_edit(&tab.id);
+            let seed = Seed::from(self, vec![tab.clone()], tab.route());
+            if open(self, seeded(seed), None, false).is_none() {
+                return false;
+            }
+            self.tab_moved_out(&tab.uid(), tx);
+            true
         }
 
         /// Sends `tab` to the window under the pointer, where it joins the strip, and drops it here.

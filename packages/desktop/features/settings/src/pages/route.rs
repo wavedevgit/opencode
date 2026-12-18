@@ -14,6 +14,7 @@ pub enum Page {
     Models,
     Roles,
     Secrets,
+    Usage,
     Extensions,
     Projects,
     Worktrees,
@@ -23,6 +24,7 @@ pub enum Page {
     Appearance,
     Notifications,
     Shortcuts,
+    Enhancements,
     Servers,
     Experimental,
     About,
@@ -40,6 +42,7 @@ impl Page {
             Page::Models => "models",
             Page::Roles => "roles",
             Page::Secrets => "secrets",
+            Page::Usage => "usage",
             Page::Extensions => "extensions",
             Page::Projects => "projects",
             Page::Worktrees => "workspaces",
@@ -47,6 +50,7 @@ impl Page {
             Page::Appearance => "appearance",
             Page::Notifications => "notifications",
             Page::Shortcuts => "shortcuts",
+            Page::Enhancements => "enhancements",
             Page::Servers => "servers",
             Page::Experimental => "experimental",
             Page::About => "about",
@@ -63,6 +67,7 @@ impl Page {
             "models" => Page::Models,
             "roles" => Page::Roles,
             "secrets" => Page::Secrets,
+            "usage" => Page::Usage,
             "extensions" | "plugins" => Page::Extensions,
             "projects" => Page::Projects,
             "workspaces" | "worktrees" => Page::Worktrees,
@@ -70,6 +75,7 @@ impl Page {
             "appearance" => Page::Appearance,
             "notifications" => Page::Notifications,
             "shortcuts" | "keybinds" => Page::Shortcuts,
+            "enhancements" => Page::Enhancements,
             "servers" | "server" => Page::Servers,
             "experimental" => Page::Experimental,
             "about" => Page::About,
@@ -86,6 +92,7 @@ impl Page {
             Page::Models => t!("settings.models.title"),
             Page::Roles => t!("settings.roles.title"),
             Page::Secrets => t!("settings.tab.secrets"),
+            Page::Usage => "Usage",
             Page::Extensions => t!("settings.tab.extensions"),
             Page::Projects => t!("settings.tab.projects"),
             Page::Worktrees => t!("settings.tab.workspaces"),
@@ -93,6 +100,7 @@ impl Page {
             Page::Appearance => t!("settings.general.section.appearance"),
             Page::Notifications => t!("settings.tab.notifications"),
             Page::Shortcuts => t!("settings.shortcuts.title"),
+            Page::Enhancements => "Enhancements",
             Page::Servers => t!("settings.section.server"),
             Page::Experimental => t!("settings.tab.experimental"),
             Page::About => t!("settings.tab.about"),
@@ -114,7 +122,7 @@ impl Page {
     pub fn per_server(&self) -> bool {
         matches!(
             self,
-            Page::Providers | Page::Models | Page::Roles | Page::Secrets | Page::Extensions | Page::Projects | Page::Worktrees | Page::Project(..)
+            Page::Providers | Page::Models | Page::Roles | Page::Secrets | Page::Usage | Page::Extensions | Page::Projects | Page::Worktrees | Page::Project(..)
         )
     }
 
@@ -125,6 +133,7 @@ impl Page {
             Page::Models => &ic::MODELS,
             Page::Roles => &ic::OUTLINE_BRAIN,
             Page::Secrets => &ic::LOCK,
+            Page::Usage => &ic::MODELS,
             Page::Extensions | Page::Plugin(_) => &ic::EXTENSIONS,
             Page::Projects => &ic::FOLDER,
             Page::Worktrees => &ic::OUTLINE_WORKTREE,
@@ -132,6 +141,7 @@ impl Page {
             Page::Appearance => &ic::APPEARANCE,
             Page::Notifications => &ic::NOTIFICATIONS,
             Page::Shortcuts => &ic::KEYBOARD,
+            Page::Enhancements => &ic::EXTENSIONS,
             Page::Servers => &ic::SERVER,
             Page::Experimental => &ic::FLASK,
             Page::About => &ic::INFO,

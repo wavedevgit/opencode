@@ -220,6 +220,7 @@ fn build_index(s: &dyn SettingsHost, inputs: &cache::IndexInputs) -> Vec<Entry> 
         };
         let keywords = match page {
             Page::Shortcuts => "keybind keyboard hotkey",
+            Page::Enhancements => "enhancements plugin required features ponytail skill",
             Page::About => "version license credits",
             Page::Experimental => "experiments preview beta",
             Page::Worktrees => "workspaces disk usage cleanup delete",
@@ -227,6 +228,7 @@ fn build_index(s: &dyn SettingsHost, inputs: &cache::IndexInputs) -> Vec<Entry> 
             Page::Models => "model picker visibility",
             Page::Roles => "subagents agents general explore title model",
             Page::Secrets => "env environment api key secret token",
+            Page::Usage => "usage quota credits balance subscription topup plan price chart",
             _ => "",
         };
         let id = format!("{}::{label}", page.id());
