@@ -52,11 +52,16 @@ const AUTO_RESUME_PLUGIN_SOURCE: &str =
     include_str!("../../../../../../plugins/auto-resume/opencode-auto-resume.js");
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SFTP_PLUGIN_SOURCE: &str =
+    include_str!("../../../../../../plugins/sftp/opencode-sftp.js");
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const BUNDLED_PLUGINS: &[(&str, &str)] = &[
     ("opencode-enhancements.js", ENHANCEMENTS_PLUGIN_SOURCE),
     ("opencode-usage.js", USAGE_PLUGIN_SOURCE),
     ("opencode-tailscale.js", TAILSCALE_PLUGIN_SOURCE),
     ("opencode-auto-resume.js", AUTO_RESUME_PLUGIN_SOURCE),
+    ("opencode-sftp.js", SFTP_PLUGIN_SOURCE),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,7 +404,7 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let title = "Enhancement plugins required";
     let detail = match reason {
         MissingReason::NotInstalled => {
-            "The OpenCode Enhanced plugins (Enhancements, Usage, Tailscale, Auto Resume) are not all installed. Auto-install will place them in ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
+            "The OpenCode Enhanced plugins (Enhancements, Usage, Tailscale, Auto Resume, SFTP) are not all installed. Auto-install will place them in ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
         }
         MissingReason::ServerUnavailable => {
             "Could not verify whether all OpenCode Enhanced plugins are installed. Auto-install will place them in ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
@@ -430,7 +435,7 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .child(text(title).font(TITLE).color(p.text).wrap().w_full())
         .child(text(detail).font(widgets::BODY).color(p.muted).wrap().w_full())
         .child(
-            text("Destination: ~/.config/opencode/plugins/ (opencode-enhancements.js, opencode-usage.js, opencode-tailscale.js, opencode-auto-resume.js)")
+            text("Destination: ~/.config/opencode/plugins/ (opencode-enhancements.js, opencode-usage.js, opencode-tailscale.js, opencode-auto-resume.js, opencode-sftp.js)")
                 .font(opencode_ui::style::UI)
                 .color(p.faint)
                 .wrap()

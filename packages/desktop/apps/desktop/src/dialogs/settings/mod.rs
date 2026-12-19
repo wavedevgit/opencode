@@ -230,6 +230,12 @@ impl SettingsHost for App {
     fn refresh_usage(&mut self, server: &ServerKey) {
         crate::dialogs::usage::refresh(self, server);
     }
+    fn usage_include_other_harnesses(&self) -> bool {
+        crate::dialogs::usage::include_other_harnesses(self)
+    }
+    fn set_usage_include_other_harnesses(&mut self, enabled: bool, server: &ServerKey, tx: &mut Tx) {
+        crate::dialogs::usage::set_include_other_harnesses(self, enabled, server, tx);
+    }
     crate::kernel::forward_self_to!(crate::servers::registry =>
         fn server_is_hidden(&self, key: &ServerKey) -> bool = is_hidden;
         fn server_can_hide(&self, key: &ServerKey) -> bool = can_hide;

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { describe, test } from "node:test"
 import plugin, {
   aggregateTokenUsage,
@@ -6,6 +9,7 @@ import plugin, {
   decodeJwtPayload,
   parseTimestampMs,
   refinePlanPrice,
+  scanOtherHarnessSessions,
   shortId,
 } from "./opencode-usage.js"
 
@@ -295,5 +299,225 @@ describe("opencode-usage plugin", () => {
 
     await cleanup()
     assert.equal(disposed, true)
+  })
+
+  test("includeOtherHarnesses reads Claude Code, Codex, and Gemini CLI sessions only when enabled", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-usage-harnesses-"))
+    try {
+      // Claude Code session (.jsonl with malformed line + duplicate streaming message.id)
+      const claudeDir = path.join(tmpHome, ".claude", "projects", "my-app")
+      fs.mkdirSync(claudeDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(claudeDir, "ses-claude-1.jsonl"),
+        [
+          "{bad json line",
+          JSON.stringify({
+            type: "user",
+            sessionId: "claude-1",
+            timestamp: "2026-12-18T10:00:00Z",
+            message: { role: "user", content: "Refactor auth middleware" },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            sessionId: "claude-1",
+            timestamp: "2026-12-18T10:01:00Z",
+            message: {
+              id: "msg_1",
+              role: "assistant",
+              model: "claude-sonnet-4-5",
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 200,
+                cache_read_input_tokens: 500,
+                cache_creation_input_tokens: 100,
+              },
+            },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            sessionId: "claude-1",
+            timestamp: "2026-12-18T10:02:00Z",
+            message: {
+              id: "msg_1",
+              role: "assistant",
+              model: "claude-sonnet-4-5",
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 400,
+                cache_read_input_tokens: 500,
+                cache_creation_input_tokens: 100,
+              },
+            },
+          }),
+        ].join("\n"),
+      )
+
+      // Codex CLI session (.jsonl with turn_context + token_count total_token_usage)
+      const codexDir = path.join(tmpHome, ".codex", "sessions", "2026", "12")
+      fs.mkdirSync(codexDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(codexDir, "rollout-1.jsonl"),
+        [
+          JSON.stringify({
+            type: "session_meta",
+            timestamp: "2026-12-18T11:00:00Z",
+            payload: { id: "codex-1", cwd: "/work/backend" },
+          }),
+          JSON.stringify({
+            type: "turn_context",
+            timestamp: "2026-12-18T11:00:05Z",
+            payload: { model: "gpt-5-codex" },
+          }),
+          JSON.stringify({
+            type: "event_msg",
+            timestamp: "2026-12-18T11:05:00Z",
+            payload: {
+              type: "token_count",
+              info: {
+                total_token_usage: {
+                  input_tokens: 2000,
+                  cached_input_tokens: 800,
+                  output_tokens: 600,
+                  reasoning_output_tokens: 150,
+                },
+              },
+            },
+          }),
+        ].join("\n"),
+      )
+
+      // Gemini CLI session (.json under ~/.gemini/tmp/**/chats/*.json)
+      const geminiDir = path.join(tmpHome, ".gemini", "tmp", "hash123", "chats")
+      fs.mkdirSync(geminiDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(geminiDir, "session-gemini-1.json"),
+        JSON.stringify({
+          sessionId: "gem-1",
+          summary: "Fix CSS grid",
+          lastUpdated: "2026-12-18T12:00:00Z",
+          messages: [
+            { type: "user", content: "Fix CSS grid" },
+            {
+              type: "gemini",
+              model: "gemini-2.5-pro",
+              tokens: { input: 3000, output: 700, cached: 1200, thoughts: 250 },
+            },
+          ],
+        }),
+      )
+
+      const scanned = scanOtherHarnessSessions({ homeDir: tmpHome })
+      assert.equal(scanned.length, 3)
+
+      const controller = createUsageController({
+        homeDir: tmpHome,
+        listIntegrations: async () => ({ data: [] }),
+        listModels: async () => ({ data: [] }),
+        listSessions: async () => ({
+          data: [
+            {
+              id: "ses_oc_1",
+              title: "OpenCode session",
+              model: { providerID: "anthropic", id: "claude-sonnet-4-5" },
+              tokens: { input: 500, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+              cost: 0,
+              time: { updated: Date.parse("2026-12-18T09:00:00Z") },
+            },
+          ],
+        }),
+      })
+
+      // Default (false): ONLY OpenCode sessions
+      const snapOff = await controller.snapshot({ includeTokens: true, includeOtherHarnesses: false })
+      assert.equal(snapOff.tokens.totalSessions, 1)
+      assert.deepEqual(snapOff.tokens.harnesses, ["OpenCode"])
+      assert.equal(snapOff.tokens.sessions[0].harness, "OpenCode")
+
+      // Enabled (true): OpenCode + Claude Code + Codex + Gemini CLI
+      const snapOn = await controller.snapshot({ includeTokens: true, includeOtherHarnesses: true })
+      assert.equal(snapOn.tokens.totalSessions, 4)
+      assert.deepEqual(snapOn.tokens.harnesses, ["OpenCode", "Claude Code", "Codex", "Gemini CLI"])
+
+      const byHarness = new Map(snapOn.tokens.sessions.map((s) => [s.harness, s]))
+      assert.equal(byHarness.get("Claude Code").tokens.input, 1000)
+      assert.equal(byHarness.get("Claude Code").tokens.output, 400)
+      assert.equal(byHarness.get("Claude Code").tokens.cacheRead, 500)
+      assert.equal(byHarness.get("Claude Code").tokens.cacheWrite, 100)
+      assert.equal(byHarness.get("Claude Code").title, "Refactor auth middleware")
+
+      assert.equal(byHarness.get("Codex").tokens.input, 2000)
+      assert.equal(byHarness.get("Codex").tokens.output, 600)
+      assert.equal(byHarness.get("Codex").tokens.cacheRead, 800)
+      assert.equal(byHarness.get("Codex").tokens.reasoning, 150)
+      assert.equal(byHarness.get("Codex").modelId, "gpt-5-codex")
+
+      assert.equal(byHarness.get("Gemini CLI").tokens.input, 3000)
+      assert.equal(byHarness.get("Gemini CLI").tokens.output, 700)
+      assert.equal(byHarness.get("Gemini CLI").tokens.cacheRead, 1200)
+      assert.equal(byHarness.get("Gemini CLI").tokens.reasoning, 250)
+      assert.equal(byHarness.get("Gemini CLI").title, "Fix CSS grid")
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  test("extracts lifetimeUsd only for connected OpenCode accounts and never probes unconnected providers", async () => {
+    const probedUrls = []
+    const fakeFetch = async (url) => {
+      probedUrls.push(url)
+      if (url === "https://openrouter.ai/api/v1/credits") {
+        return makeJsonResponse({ error: "forbidden" }, 403)
+      }
+      if (url === "https://openrouter.ai/api/v1/auth/key") {
+        return makeJsonResponse({
+          data: {
+            usage: 84.2,
+            usage_monthly: 12.4,
+            limit: 200,
+            limit_remaining: 115.8,
+          },
+        })
+      }
+      if (url === "https://ai-gateway.vercel.sh/v1/credits") {
+        return makeJsonResponse({ balance: 45.0, total_used: 18.75 })
+      }
+      throw new Error(`Unexpected probe to unconnected provider URL: ${url}`)
+    }
+
+    const controller = createUsageController({
+      fetch: fakeFetch,
+      listIntegrations: async () => ({
+        data: [
+          {
+            id: "openrouter",
+            connections: [{ type: "credential", id: "cred_or", label: "Work OR", method: "key" }],
+          },
+          {
+            id: "vercel",
+            connections: [{ type: "credential", id: "cred_vercel", label: "Gateway", method: "key" }],
+          },
+          // Provider with zero connections must never be probed
+          {
+            id: "deepseek",
+            connections: [],
+          },
+        ],
+      }),
+      getActiveConnection: async () => null,
+      resolveConnection: async (conn) => ({ type: "key", key: `secret-${conn.id}` }),
+      listModels: async () => ({ data: [] }),
+      listSessions: async () => ({ data: [] }),
+    })
+
+    const snap = await controller.snapshot({ includeTokens: false })
+    assert.equal(Object.keys(snap.accounts).length, 2)
+    assert.equal(snap.accounts.deepseek, undefined)
+    assert.ok(!probedUrls.some((u) => u.includes("deepseek")))
+
+    assert.equal(snap.accounts.openrouter.usage.lifetimeUsd, 84.2)
+    assert.equal(snap.accounts.openrouter.usage.lifetimeLabel, "$12.40 this month · $84.20 lifetime")
+
+    assert.equal(snap.accounts.vercel.usage.lifetimeUsd, 18.75)
+    assert.equal(snap.accounts.vercel.usage.lifetimeLabel, "$18.75 lifetime")
   })
 })

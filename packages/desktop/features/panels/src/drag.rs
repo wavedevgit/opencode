@@ -282,15 +282,41 @@ pub fn side_tab_gesture(
                 let drag = &host.side().pane_drag;
                 drag.state.key().and_then(|k| hit(&drag.zones.borrow(), at, k))
             };
-            dispatch_pane_drag(host, PaneDragEvent::Move { at, target }, tx)
+            let no_target = target.is_none();
+            let drawn = dispatch_pane_drag(host, PaneDragEvent::Move { at, target }, tx);
+            // Chrome-style tear-out: pulling a file/panel tab outside the window bounds with no
+            // pane drop target immediately pops it out into a new window.
+            if no_target
+                && (at[0] < 0.0 || at[1] < 0.0)
+                && let PaneDragState::Dragging { key: drag_key, .. } = &host.side().pane_drag.state
+                && host.can_pop_out_panel_tab(drag_key)
+            {
+                let pop_key = drag_key.clone();
+                dispatch_pane_drag(host, PaneDragEvent::Cancel, tx);
+                host.pop_out_panel_tab(&pop_key, tx);
+                return;
+            }
+            drawn
         }
         Phase::Up => {
             // Released off the tab or cancelled: no click follows to swallow.
             if d.cancelled() || !((0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y)) {
                 host.side_mut().pane_drag.suppress_click = false;
             }
+            let pop_out_key = if !d.cancelled()
+                && let PaneDragState::Dragging { key: drag_key, target: None, .. } = &host.side().pane_drag.state
+                && host.can_pop_out_panel_tab(drag_key)
+            {
+                Some(drag_key.clone())
+            } else {
+                None
+            };
             let event = if d.cancelled() { PaneDragEvent::Cancel } else { PaneDragEvent::Up };
-            draggable && dispatch_pane_drag(host, event, tx)
+            let drawn = draggable && dispatch_pane_drag(host, event, tx);
+            if let Some(pop_key) = pop_out_key {
+                host.pop_out_panel_tab(&pop_key, tx);
+            }
+            drawn
         }
     };
     if !drawn {

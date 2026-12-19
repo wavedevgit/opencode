@@ -115,6 +115,18 @@ impl PanelsHost for App {
         focus::on_panel_focused(self, plugin, session, tab, restored);
     }
 
+    fn can_pop_out_panel_tab(&self, _key: &str) -> bool {
+        self.can_open_session_in_new_window() && matches!(&*self.route, crate::Route::Session { .. })
+    }
+
+    fn pop_out_panel_tab(&mut self, key: &str, tx: &mut Tx) {
+        let crate::Route::Session { server, id } = (*self.route).clone() else {
+            return;
+        };
+        self.open_side_tab(key, None, false, true, tx);
+        self.open_session_window_keep_open(&server, &id);
+    }
+
     fn session_directory(&self, sid: &str) -> Option<&str> {
         self.session_untracked(sid).map(|s| s.directory.as_str())
     }

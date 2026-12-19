@@ -283,6 +283,10 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         0
     }
     fn refresh_usage(&mut self, _server: &ServerKey) {}
+    fn usage_include_other_harnesses(&self) -> bool {
+        false
+    }
+    fn set_usage_include_other_harnesses(&mut self, _enabled: bool, _server: &ServerKey, _tx: &mut Tx) {}
 
     fn sync_mcp(&mut self, _dir: &str) {}
     fn mcp_servers(&self, _dir: &str) -> Option<&[McpServer]> {

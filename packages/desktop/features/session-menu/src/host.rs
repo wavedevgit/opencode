@@ -267,6 +267,12 @@ pub trait SessionMenuHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlay
     fn run_tab_menu_extra(&mut self, _uid: &str, _menu_id: &str, _tx: &mut Tx) -> bool {
         false
     }
+    /// Whether the desktop host can open a session in a new standalone window.
+    fn can_open_session_in_new_window(&self) -> bool {
+        false
+    }
+    /// Opens session `(server, id)` in a new standalone window (moving its tab if possible).
+    fn open_session_in_new_window(&mut self, _server: &ServerKey, _id: &str, _tx: &mut Tx) {}
     /// Closes window tab `uid`.
     fn close_tab(&mut self, uid: &str, tx: &mut Tx) {
         let _ = (uid, tx);

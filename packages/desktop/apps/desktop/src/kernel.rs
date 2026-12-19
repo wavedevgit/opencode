@@ -263,7 +263,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::session_menu::SessionMenuFeature);
     b.with_feature(&crate::settings::SettingsFeature);
     b.with_feature(&crate::dialogs::enhancements::EnhancementsFeature);
-    b.with_feature(&crate::dialogs::usage::UsageFeature);
+    b.with_feature(&crate::dialogs::usage::UsageFeature); b.with_feature(&crate::dialogs::sftp::SftpFeature);
     b.with_feature(&crate::background_notice::BackgroundNoticeFeature);
     b.with_feature(&crate::subagents::SubagentsFeature);
     b.with_feature(&crate::switcher::SwitcherFeature);

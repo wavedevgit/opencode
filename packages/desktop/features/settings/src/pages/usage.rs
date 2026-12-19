@@ -73,6 +73,8 @@ pub struct AccountUsage {
     pub status: FetchStatus,
     pub windows: Vec<UsageWindow>,
     pub credits: Option<CreditBalance>,
+    pub lifetime_usd: Option<f64>,
+    pub lifetime_label: Option<String>,
 }
 
 /// Canonical `{ [provider]: { id: "unique-short-id", usage: { ... } } }` entry.
@@ -158,17 +160,21 @@ fn pill(p: &Pal, label: String, color: Color) -> El {
         .child(text(label).font(BADGE_STYLE).color(color))
 }
 
-fn track_bar(p: &Pal, percent: f32, limited: bool, height: f32) -> El {
-    let frac = (percent / 100.0).clamp(0.0, 1.0);
-    let fill = bar_color(p, percent, limited);
+fn track_bar(p: &Pal, used_percent: f32, limited: bool, height: f32) -> El {
+    let left_frac = if limited {
+        0.0
+    } else {
+        ((100.0 - used_percent) / 100.0).clamp(0.0, 1.0)
+    };
+    let fill = bar_color(p, used_percent, limited);
     row()
         .w_full()
         .h(height)
         .radius(height * 0.5)
         .fill(p.layer3)
         .clip_rounded(height * 0.5)
-        .child(el().h(height).grow(frac).fill(fill))
-        .child(el().h(height).grow(1.0 - frac))
+        .child(el().h(height).grow(left_frac).fill(fill))
+        .child(el().h(height).grow(1.0 - left_frac))
 }
 
 fn provider_glyph(p: &Pal, provider: &str, size: f32) -> El {
@@ -224,10 +230,11 @@ fn account_section(p: &Pal, key: &str, entry: &AccountUsageEntry, now_ms: i64) -
     if !u.windows.is_empty() {
         let mut chart = col().w_full().gap(8.0);
         for (i, w) in u.windows.iter().enumerate() {
+            let left_pct = if w.limited { 0.0 } else { (100.0 - w.percent).clamp(0.0, 100.0) };
             let status_label = if w.unlimited {
                 "Unlimited".to_owned()
             } else {
-                format!("{}% used", w.percent.round() as i32)
+                format!("{}% left", left_pct.round() as i32)
             };
             let detail = if let Some(at) = w.resets_at_ms.filter(|&at| at > now_ms) {
                 Some(format_duration(at, now_ms))
@@ -282,7 +289,22 @@ fn account_section(p: &Pal, key: &str, entry: &AccountUsageEntry, now_ms: i64) -
         section = section.child(block);
     }
 
-    if u.windows.is_empty() && u.credits.is_none() {
+    let lifetime_text = u
+        .lifetime_label
+        .clone()
+        .or_else(|| u.lifetime_usd.filter(|&v| v >= 0.0).map(|v| format!("{} lifetime", format_money(v, "USD"))));
+    if let Some(lbl) = lifetime_text {
+        section = section.child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text("Account spend").font(LINE).color(p.muted))
+                .child(spacer())
+                .child(text(lbl).font(NUM).color(p.text)),
+        );
+    }
+
+    if u.windows.is_empty() && u.credits.is_none() && u.lifetime_label.is_none() && u.lifetime_usd.is_none() {
         let note = match &u.status {
             FetchStatus::Error(err) => err.clone(),
             FetchStatus::Unsupported(msg) => msg.clone(),
@@ -295,10 +317,24 @@ fn account_section(p: &Pal, key: &str, entry: &AccountUsageEntry, now_ms: i64) -
 }
 
 /// Renders the shared Usage body for the active tab (Quotas or Token Usage).
-pub fn render_tab_content(p: &Pal, snap: &UsageSnapshot, tab: UsageTab, now_ms: i64) -> El {
+pub fn render_tab_content<H: 'static>(
+    p: &Pal,
+    snap: &UsageSnapshot,
+    tab: UsageTab,
+    now_ms: i64,
+    include_other_harnesses: bool,
+    on_toggle_harnesses: fn(&mut H, bool, &mut Tx),
+) -> El {
     match tab {
         UsageTab::Quotas => render_content(p, snap, now_ms),
-        UsageTab::Tokens => super::usage_tokens::render(p, &snap.tokens, &snap.accounts, snap.loading),
+        UsageTab::Tokens => super::usage_tokens::render(
+            p,
+            &snap.tokens,
+            &snap.accounts,
+            snap.loading,
+            include_other_harnesses,
+            on_toggle_harnesses,
+        ),
     }
 }
 
@@ -344,6 +380,11 @@ fn select_usage_tab(s: &mut dyn SettingsHost, tab: UsageTab, tx: &mut Tx) {
     tx.instant();
 }
 
+fn toggle_other_harnesses(s: &mut dyn SettingsHost, enabled: bool, tx: &mut Tx) {
+    let key = s.settings_pages().server.key.clone();
+    s.set_usage_include_other_harnesses(enabled, &key, tx);
+}
+
 pub fn tab_bar<H: 'static>(
     p: &Pal,
     active: UsageTab,
@@ -370,6 +411,7 @@ pub fn tab_bar<H: 'static>(
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let server_key = s.settings_pages().server.key.clone();
     let active_tab = s.settings_pages().usage_tab;
+    let include_harnesses = s.usage_include_other_harnesses();
     let snap = s.usage_snapshot(&server_key);
     let now_ms = s.usage_now_ms();
     let refresh_key = server_key.clone();
@@ -394,7 +436,14 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .w_full()
         .gap(8.0)
         .child(tab_bar::<H>(p, active_tab, |s, tab, tx| select_usage_tab(s, tab, tx)))
-        .child(render_tab_content(p, &snap, active_tab, now_ms));
+        .child(render_tab_content::<H>(
+            p,
+            &snap,
+            active_tab,
+            now_ms,
+            include_harnesses,
+            |s, enabled, tx| toggle_other_harnesses(s, enabled, tx),
+        ));
 
     page_with(
         p,

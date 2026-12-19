@@ -203,11 +203,18 @@ impl SessionMenuHost for App {
         }
         out.extend(snooze);
         #[cfg(not(target_arch = "wasm32"))]
-        if self.tab(uid).is_some() {
+        if let Some(t) = self.tab(uid) {
+            let can_move = self.can_pop_out_tab(uid);
+            let can_open_session = !t.is_draft() && self.can_open_session_in_new_window();
+            let label = if can_move {
+                opencode_i18n::t!("rune.tabs.moveToNewWindow")
+            } else {
+                "Open in new window"
+            };
             out.push(crate::session_menu::Line::Extra(
-                opencode_ui::popup::Item::new("window:pop-out", opencode_i18n::t!("rune.tabs.moveToNewWindow"))
+                opencode_ui::popup::Item::new("window:pop-out", label)
                     .icon(&rune_theme_opencode::icons::SQUARE_ARROW_TOP_RIGHT)
-                    .enabled(self.can_pop_out_tab(uid)),
+                    .enabled(can_move || can_open_session),
             ));
         }
         out
@@ -216,7 +223,12 @@ impl SessionMenuHost for App {
     fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, tx: &mut Tx) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if menu_id == "window:pop-out" {
-            self.pop_out_tab(uid, tx);
+            if !self.pop_out_tab(uid, tx)
+                && let Some(t) = self.tab(uid).cloned()
+                && !t.is_draft()
+            {
+                self.open_session_in_new_window(&t.server, &t.id, tx);
+            }
             return true;
         }
         if crate::tabs::snooze::run_menu(self, uid, menu_id, tx) {
@@ -229,6 +241,14 @@ impl SessionMenuHost for App {
             return true;
         }
         crate::shell::navigation::groups::run_tab_menu(self, uid, menu_id, tx)
+    }
+
+    fn can_open_session_in_new_window(&self) -> bool {
+        App::can_open_session_in_new_window(self)
+    }
+
+    fn open_session_in_new_window(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        App::open_session_in_new_window(self, server, id, tx);
     }
 
     fn close_tab(&mut self, uid: &str, tx: &mut Tx) {

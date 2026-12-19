@@ -488,6 +488,23 @@ pub fn context_menus<H: PanelsHost + 'static>(host: &H, p: &Pal) -> Vec<El> {
                     ))
                     .child(col().w_full().py(4.0).child(popover::divider(p, "side-tab-menu-divider")));
             }
+            if host.can_pop_out_panel_tab(&tk) {
+                let pop_key = tk.clone();
+                rows = rows
+                    .child(menu_row::<H>(
+                        p,
+                        "side-tab-menu-open-new-window",
+                        None,
+                        "Open in new window",
+                        &[],
+                        true,
+                        move |s: &mut H, tx: &mut Tx| {
+                            s.side_mut().menu.close_tab_menu();
+                            s.pop_out_panel_tab(&pop_key, tx);
+                        },
+                    ))
+                    .child(col().w_full().py(4.0).child(popover::divider(p, "side-tab-menu-popout-divider")));
+            }
             let rows = rows
                 .child(menu_row::<H>(
                     p,

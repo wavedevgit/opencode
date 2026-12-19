@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use opencode_ui::palette::Pal;
+use opencode_ui::palette::{Pal, kit};
 use opencode_ui::provider_mark;
-use rune::{Color, El, TextStyle, col, el, icon, row, rule, spacer, text};
+use rune::{Color, El, TextStyle, Tx, col, el, icon, row, rule, spacer, text};
+use rune_kit::Checkbox;
 
 use super::usage::{AccountUsageEntry, BillingKind};
 use super::{BODY, LINE, NAME};
@@ -64,6 +65,7 @@ pub struct ModelUsageRow {
 pub struct SessionUsageRow {
     pub id: String,
     pub title: String,
+    pub harness: String,
     pub provider: String,
     pub model_id: String,
     pub updated: i64,
@@ -78,6 +80,7 @@ pub struct TokenUsageSummary {
     pub totals: TokenCounts,
     pub estimated_api_usd: f64,
     pub recorded_cost_usd: f64,
+    pub harnesses: Vec<String>,
     pub by_model: Vec<ModelUsageRow>,
     pub sessions: Vec<SessionUsageRow>,
 }
@@ -476,10 +479,12 @@ fn sessions_section(p: &Pal, sessions: &[SessionUsageRow]) -> Option<El> {
             .unwrap_or_else(|| provider_mark::mark(&s.provider));
         let title = if s.title.is_empty() { "Untitled session" } else { s.title.as_str() };
 
-        let mut meta = vec![
-            s.model_id.clone(),
-            format!("{} in / {} out", format_tokens(s.tokens.input), format_tokens(s.tokens.output)),
-        ];
+        let mut meta = Vec::with_capacity(5);
+        if !s.harness.is_empty() {
+            meta.push(s.harness.clone());
+        }
+        meta.push(s.model_id.clone());
+        meta.push(format!("{} in / {} out", format_tokens(s.tokens.input), format_tokens(s.tokens.output)));
         if s.tokens.reasoning > 0 {
             meta.push(format!("{} reasoning", format_tokens(s.tokens.reasoning)));
         }
@@ -531,14 +536,96 @@ fn sessions_section(p: &Pal, sessions: &[SessionUsageRow]) -> Option<El> {
     )
 }
 
+fn harness_pill(p: &Pal, label: &str) -> El {
+    row()
+        .px(7.0)
+        .py(2.0)
+        .radius(999.0)
+        .fill(p.layer2)
+        .child(text(label.to_owned()).font(BADGE_STYLE).color(p.muted))
+}
+
+fn harness_controls_bar<H: 'static>(
+    p: &Pal,
+    harnesses: &[String],
+    include_other_harnesses: bool,
+    loading: bool,
+    on_toggle_harnesses: fn(&mut H, bool, &mut Tx),
+) -> El {
+    let next = !include_other_harnesses;
+    let toggle = Checkbox::new(include_other_harnesses)
+        .label("Include other harnesses")
+        .disabled(loading)
+        .on_toggle_tx(move |s: &mut H, tx: &mut Tx| on_toggle_harnesses(s, next, tx))
+        .build(&kit(p))
+        .key("token-usage-other-harnesses")
+        .help("Also read local Claude Code, Codex, and Gemini CLI session files.".to_owned());
+
+    let mut pills = row().gap(6.0).center_y().wrap();
+    for h in harnesses {
+        pills = pills.child(harness_pill(p, h));
+    }
+
+    row()
+        .key("token-usage-harness-bar")
+        .w_full()
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .child(toggle)
+        .child(spacer())
+        .child(pills)
+}
+
+fn connected_account_spend_section(
+    p: &Pal,
+    accounts: &BTreeMap<String, AccountUsageEntry>,
+) -> Option<El> {
+    let mut total_usd = 0.0;
+    let mut parts: Vec<String> = Vec::new();
+    for entry in accounts.values() {
+        let u = &entry.usage;
+        if let Some(usd) = u.lifetime_usd.filter(|&v| v > 0.0) {
+            total_usd += usd;
+            let detail = u
+                .lifetime_label
+                .clone()
+                .unwrap_or_else(|| format!("{} lifetime", format_money(usd)));
+            parts.push(format!("{}: {detail}", u.provider_name));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(
+        col()
+            .key("token-account-spend")
+            .w_full()
+            .py(12.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(text("Connected account spend").font(NAME).color(p.text))
+                    .child(spacer())
+                    .child(text(format_money(total_usd)).font(NUM).color(p.text)),
+            )
+            .child(text(parts.join(" · ")).font(BADGE_STYLE).color(p.muted).wrap().w_full()),
+    )
+}
+
 /// Renders the Token Usage tab content.
-pub fn render(
+pub fn render<H: 'static>(
     p: &Pal,
     summary: &TokenUsageSummary,
     accounts: &BTreeMap<String, AccountUsageEntry>,
     loading: bool,
+    include_other_harnesses: bool,
+    on_toggle_harnesses: fn(&mut H, bool, &mut Tx),
 ) -> El {
     let (sub_monthly, sub_count, sub_prices) = subscription_summary(accounts);
+    let harness_bar = harness_controls_bar(p, &summary.harnesses, include_other_harnesses, loading, on_toggle_harnesses);
 
     if summary.total_sessions == 0 && summary.totals.total() == 0 {
         let (title, body) = if loading {
@@ -546,13 +633,23 @@ pub fn render(
         } else {
             ("No token usage yet", "Start a session to see token counts, cache stats, and estimated API cost here.")
         };
-        return col()
+        let mut empty = col()
             .key("token-usage-empty")
             .w_full()
-            .py(16.0)
-            .gap(6.0)
-            .child(text(title).font(NAME).color(p.text))
-            .child(text(body).font(BODY).color(p.muted).wrap().w_full());
+            .child(harness_bar)
+            .child(rule(0.5, p.border))
+            .child(
+                col()
+                    .w_full()
+                    .py(16.0)
+                    .gap(6.0)
+                    .child(text(title).font(NAME).color(p.text))
+                    .child(text(body).font(BODY).color(p.muted).wrap().w_full()),
+            );
+        if let Some(spend) = connected_account_spend_section(p, accounts) {
+            empty = empty.child(rule(0.5, p.border)).child(spend);
+        }
+        return empty;
     }
 
     let actual_paid_val = if sub_monthly > 0.0 {
@@ -613,7 +710,15 @@ pub fn render(
             Some(format!("{} read", format_tokens(summary.totals.cache_read))),
         ));
 
-    let mut out = col().key("token-usage-stack").w_full().child(stats);
+    let mut out = col()
+        .key("token-usage-stack")
+        .w_full()
+        .child(harness_bar)
+        .child(rule(0.5, p.border))
+        .child(stats);
+    if let Some(spend) = connected_account_spend_section(p, accounts) {
+        out = out.child(rule(0.5, p.border)).child(spend);
+    }
     if let Some(graph) = models_graph_section(p, &summary.by_model, sub_monthly, &sub_prices) {
         out = out.child(rule(0.5, p.border)).child(graph);
     }

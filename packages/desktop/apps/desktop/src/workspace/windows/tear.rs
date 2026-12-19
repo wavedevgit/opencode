@@ -37,6 +37,30 @@ impl crate::App {
     pub(crate) fn pop_out_tab(&mut self, _uid: &str, _tx: &mut rune::Tx) -> bool {
         false
     }
+
+    #[inline]
+    pub(crate) fn can_open_session_in_new_window(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(crate) fn open_session_in_new_window(
+        &mut self,
+        _server: &opencode_kit::servers::ServerKey,
+        _id: &str,
+        _tx: &mut rune::Tx,
+    ) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(crate) fn open_session_window_keep_open(
+        &mut self,
+        _server: &opencode_kit::servers::ServerKey,
+        _id: &str,
+    ) -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -99,7 +123,15 @@ mod native {
     impl App {
         /// The strip's tear-out gesture, on each move while the button is down.
         pub(crate) fn tear_move(&mut self, m: TabTearMove, tx: &mut Tx) {
-            let Some(point) = m.screen_point else { return };
+            let Some(point) = m.screen_point else {
+                // On Wayland (no global pointer coordinates), detach immediately the moment the
+                // tab crosses the tear threshold (`m.torn == true`), just like Chrome.
+                if m.torn && self.can_pop_out_tab(&m.id) {
+                    self.gestures.tab_drag.cancel();
+                    self.pop_out_tab(&m.id, tx);
+                }
+                return;
+            };
             match (matches!(self.window.tear, Tear::Out(_)), m.torn) {
                 (false, true) => self.tear_open(&m, point),
                 (true, true) => self.tear_follow(point),
@@ -134,11 +166,18 @@ mod native {
 
         /// The button came up with the tab off the strip.
         pub(crate) fn tear_release(&mut self, t: TabTearOut, tx: &mut Tx) {
-            // Where it let go is unknown: the tab stays here, and a window following it goes.
-            let Some(point) = t.screen_point else { return self.tear_back() };
+            // On Wayland (and compositors without global pointer coordinates), `screen_point` is
+            // `None`. Detach the torn tab directly into a new focused standalone window (Chromium
+            // style) instead of silently cancelling the drag.
+            let Some(point) = t.screen_point else {
+                self.tear_back();
+                self.pop_out_tab(&t.id, tx);
+                return;
+            };
             let out = match std::mem::take(&mut self.window.tear) {
                 Tear::Out(out) => out,
-                // No window followed the pointer: open one where it let go.
+                // No window followed the pointer: open one where it let go (falling back to
+                // compositor placement if window placement is unavailable).
                 Tear::Idle => {
                     let Some(tab) = self.tab(&t.id).cloned() else { return };
                     if let Some(target) = target(point, &[&self.window.id]) {
@@ -148,10 +187,10 @@ mod native {
                     if self.tabs.len() < 2 {
                         return;
                     }
-                    let Some((frame, _)) = self.torn_frame(point, [0.0, 0.0]) else { return };
+                    let frame = self.torn_frame(point, [0.0, 0.0]).map(|(f, _)| f);
                     self.leave_session_queue_edit(&tab.id);
                     let seed = Seed::from(self, vec![tab.clone()], tab.route());
-                    if open(self, seeded(seed), Some(frame), false).is_some() {
+                    if open(self, seeded(seed), frame, false).is_some() {
                         self.tab_moved_out(&tab.uid(), tx);
                     }
                     return;
@@ -271,6 +310,59 @@ mod native {
             }
             self.tab_moved_out(&tab.uid(), tx);
             true
+        }
+
+        /// Whether this desktop host can open any session in a new standalone window.
+        pub(crate) fn can_open_session_in_new_window(&self) -> bool {
+            self.persists() && !self.window.id.is_empty()
+        }
+
+        /// Opens session `(server, id)` in a new standalone desktop window without closing or
+        /// removing any open tabs, terminals, or files in the current window.
+        pub(crate) fn open_session_window_keep_open(
+            &mut self,
+            server: &opencode_kit::servers::ServerKey,
+            id: &str,
+        ) -> bool {
+            if !self.can_open_session_in_new_window() || id.is_empty() {
+                return false;
+            }
+            let existing = self.tabs.iter().find(|t| !t.is_draft() && t.is(server, id)).cloned();
+            let tab = existing.unwrap_or_else(|| {
+                let info = self.session(id);
+                let title = info.map(|s| s.title.to_string()).unwrap_or_default();
+                let dir = info
+                    .map(|s| s.directory.as_str().to_owned())
+                    .unwrap_or_else(|| (*self.default_dir).clone());
+                Tab::session_on(id, server.clone(), title, dir)
+            });
+            let route = crate::Route::session(server.clone(), id);
+            let seed = Seed::from(self, vec![tab], route);
+            open(self, seeded(seed), None, false).is_some()
+        }
+
+        /// Opens session `(server, id)` in a new standalone desktop window. If the session is
+        /// already open as a tab and other tabs remain in this window, moves that tab out cleanly;
+        /// otherwise opens a fresh window directly on that session.
+        pub(crate) fn open_session_in_new_window(
+            &mut self,
+            server: &opencode_kit::servers::ServerKey,
+            id: &str,
+            tx: &mut Tx,
+        ) -> bool {
+            if !self.can_open_session_in_new_window() || id.is_empty() {
+                return false;
+            }
+            if let Some(uid) = self
+                .tabs
+                .iter()
+                .find(|t| !t.is_draft() && t.is(server, id))
+                .map(|t| t.uid().to_owned())
+                && self.can_pop_out_tab(&uid)
+            {
+                return self.pop_out_tab(&uid, tx);
+            }
+            self.open_session_window_keep_open(server, id)
         }
 
         /// Sends `tab` to the window under the pointer, where it joins the strip, and drops it here.

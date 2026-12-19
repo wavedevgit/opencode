@@ -139,6 +139,16 @@ fn parse_account_entry(v: &Value) -> Option<AccountUsageEntry> {
             status: parse_status(u.get("status")),
             windows,
             credits: parse_credits(u.get("credits")),
+            lifetime_usd: u
+                .get("lifetimeUsd")
+                .or_else(|| u.get("lifetime_usd"))
+                .and_then(as_f64),
+            lifetime_label: u
+                .get("lifetimeLabel")
+                .or_else(|| u.get("lifetime_label"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         },
     })
 }
@@ -210,6 +220,12 @@ fn parse_tokens(v: Option<&Value>) -> TokenUsageSummary {
                     Some(SessionUsageRow {
                         id: row.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
                         title: row.get("title").and_then(Value::as_str).unwrap_or("").to_owned(),
+                        harness: row
+                            .get("harness")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("OpenCode")
+                            .to_owned(),
                         provider: row.get("provider").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
                         model_id: row
                             .get("modelId")
@@ -235,11 +251,30 @@ fn parse_tokens(v: Option<&Value>) -> TokenUsageSummary {
         })
         .unwrap_or_default();
 
+    let total_sessions = obj
+        .get("totalSessions")
+        .or_else(|| obj.get("total_sessions"))
+        .map_or(0, as_u64) as u32;
+    let harnesses: Vec<String> = obj
+        .get("harnesses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            if total_sessions > 0 {
+                vec!["OpenCode".to_owned()]
+            } else {
+                Vec::new()
+            }
+        });
+
     TokenUsageSummary {
-        total_sessions: obj
-            .get("totalSessions")
-            .or_else(|| obj.get("total_sessions"))
-            .map_or(0, as_u64) as u32,
+        total_sessions,
         totals: parse_token_counts(obj.get("totals")),
         estimated_api_usd: obj
             .get("estimatedApiUsd")
@@ -251,6 +286,7 @@ fn parse_tokens(v: Option<&Value>) -> TokenUsageSummary {
             .or_else(|| obj.get("recorded_cost_usd"))
             .and_then(as_f64)
             .unwrap_or(0.0),
+        harnesses,
         by_model,
         sessions,
     }
@@ -271,9 +307,14 @@ fn parse_snapshot(raw: &Value) -> Option<UsageSnapshot> {
 
 /// Attempts to fetch usage from the server's `opencode-usage` plugin RPC (`POST /api/rpc/usage/snapshot`).
 /// Returns `None` if the plugin is not installed/loaded or returns an unexpected response.
-pub async fn try_fetch_via_plugin(srv: &Server, active_dir: Option<&str>) -> Option<UsageSnapshot> {
+pub async fn try_fetch_via_plugin(
+    srv: &Server,
+    active_dir: Option<&str>,
+    include_other_harnesses: bool,
+) -> Option<UsageSnapshot> {
     let mut input = serde_json::Map::new();
     input.insert("includeTokens".to_owned(), Value::Bool(true));
+    input.insert("includeOtherHarnesses".to_owned(), Value::Bool(include_other_harnesses));
     if let Some(dir) = active_dir.filter(|d| !d.is_empty()) {
         input.insert("directory".to_owned(), Value::String(dir.to_owned()));
     }

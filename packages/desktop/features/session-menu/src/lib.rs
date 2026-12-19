@@ -328,27 +328,37 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
         Spot::Header => {
             let regenerating = host.menus().generating(&t.server, &t.id);
             let editing = host.menus().renaming().is_some();
+            let pop_out = host
+                .can_open_session_in_new_window()
+                .then(|| item("open-new-window", "Open in new window", true));
             [
                 item("rename", opencode_i18n::t!("common.rename"), !regenerating),
                 item("regenerate-title", opencode_i18n::t!("common.regenerateTitle"), !editing && !regenerating),
+            ]
+            .into_iter()
+            .chain(pop_out)
+            .chain([
                 item("export", asks(opencode_i18n::t!("common.export")), !exporting(host, &t.server, &t.id)),
                 Line::Sep,
                 item("delete", asks(opencode_i18n::t!("common.delete")), true),
-            ]
-            .into_iter()
+            ])
             .collect()
         }
         Spot::Row => {
             // `home/sessions/view.tsx:924-942`, `project-session-row.tsx:214-230` (opencode#66576, opencode#67748):
-            // Rename, Regenerate title, Mark read/unread, Mute/Unmute, ---, Copy >, Export..., ---, Delete...
+            // Rename, Regenerate title, Open in new window, Mark read/unread, Mute/Unmute, ---, Copy >, Export..., ---, Delete...
             let regenerating = host.menus().generating(&t.server, &t.id);
             let subagent = known.is_some_and(|i| i.parent.is_some());
             let copy_sub = copy::submenu(host, &t.server, &t.id);
+            let pop_out = host
+                .can_open_session_in_new_window()
+                .then(|| item("open-new-window", "Open in new window", true));
             [
                 item("rename", opencode_i18n::t!("common.rename"), !regenerating),
                 item("regenerate-title", opencode_i18n::t!("common.regenerateTitle"), !subagent && !regenerating),
             ]
             .into_iter()
+            .chain(pop_out)
             .chain(read_item)
             .chain((!t.id.is_empty()).then(|| mute_line(&t.server, &t.id)))
             .chain(audio_line(host, &t.server, &t.id))
@@ -482,6 +492,7 @@ pub fn run(host: &mut dyn SessionMenuHost, t: &Target, id: &str, tx: &mut Tx) {
     match id {
         "open" => host.open_session(&t.server, &t.id, tx),
         "open-background" => host.open_session_in_background(&t.server, &t.id),
+        "open-new-window" => host.open_session_in_new_window(&t.server, &t.id, tx),
         "audio-toggle" => {
             if let Some(muted) = host.browser_audio(&t.server, &t.id) {
                 host.set_browser_muted(&t.server, &t.id, !muted);

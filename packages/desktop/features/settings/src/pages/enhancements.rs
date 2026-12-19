@@ -216,6 +216,12 @@ const ENHANCED_PLUGINS: &[EnhancedPluginEntry] = &[
         ids: &["auto-resume", "opencode-auto-resume"],
         files: &["opencode-auto-resume.js", "opencode-auto-resume.ts", "opencode-auto-resume"],
     },
+    EnhancedPluginEntry {
+        name: "SFTP File Transfer",
+        description: "Browse, upload, and download files over SFTP or connected OpenCode servers.",
+        ids: &["sftp", "opencode-sftp"],
+        files: &["opencode-sftp.js", "opencode-sftp.ts", "opencode-sftp"],
+    },
 ];
 
 struct InstalledPluginRow {
@@ -313,11 +319,7 @@ fn collect_enhanced_plugins_for(
         .collect()
 }
 
-fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(
-    srv: &ServerEnhancementsState,
-    show_server_label: bool,
-    p: &Pal,
-) -> El {
+fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(srv: &ServerEnhancementsState, p: &Pal) -> El {
     let checking = srv.loading;
     let installing = srv.installing;
     let plugins = collect_enhanced_plugins_for(srv.plugins.as_deref(), srv.is_local);
@@ -325,18 +327,6 @@ fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(
     let any_failed = plugins.iter().any(|item| item.failed);
     let all_ok = installed_count == plugins.len() && !any_failed;
     let k = &kit(p);
-
-    let (badge, badge_color) = if installing {
-        ("Installing…".to_owned(), p.muted)
-    } else if checking {
-        ("Checking…".to_owned(), p.muted)
-    } else if any_failed {
-        (format!("{installed_count}/{} active · Error", plugins.len()), p.danger)
-    } else if all_ok {
-        (format!("{installed_count}/{} installed", plugins.len()), p.success)
-    } else {
-        (format!("{installed_count}/{} installed", plugins.len()), p.muted)
-    };
 
     let install_label = if installing {
         "Installing…"
@@ -415,37 +405,13 @@ fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(
         );
     }
 
-    let title = if show_server_label {
-        format!("Enhancement plugins · {}", srv.name)
-    } else {
-        "Enhancement plugins".to_owned()
-    };
-    let kind_label = if srv.is_local { "Local" } else { "Remote" };
     let subtitle = if srv.is_local {
         "OpenCode Enhanced plugins installed to ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
     } else {
         "OpenCode Enhanced plugins on this remote server (installed via the server shell)."
     };
 
-    let mut head = row().w_full().center_y().gap(8.0).child(text(title).font(NAME).color(p.text));
-    if show_server_label {
-        head = head.child(
-            row()
-                .px(8.0)
-                .py(2.0)
-                .radius(999.0)
-                .fill(p.layer2)
-                .child(text(kind_label).font(LINE).color(p.muted)),
-        );
-    }
-    head = head.child(
-        row()
-            .px(8.0)
-            .py(2.0)
-            .radius(999.0)
-            .fill(p.layer2)
-            .child(text(badge).font(LINE).color(badge_color)),
-    );
+    let head = row().w_full().center_y().gap(8.0).child(text("Enhancement plugins").font(NAME).color(p.text));
 
     let mut card = col()
         .key(format!("settings-enhancements-status-card-{slug}"))
@@ -564,7 +530,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     }
 
     body = body
-        .child(server_plugins_card::<H>(active, servers.len() > 1, p))
+        .child(server_plugins_card::<H>(active, p))
         .child(ponytail_card_for::<H>(active, p))
         .children(plugin_sections);
 

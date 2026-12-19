@@ -258,6 +258,12 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn wake_pane_plugins(&mut self, session_id: &str, bottom: bool) {
         let _ = (session_id, bottom);
     }
+    /// Whether the host can pop out panel/file tab `key` into a new standalone window.
+    fn can_pop_out_panel_tab(&self, _key: &str) -> bool {
+        false
+    }
+    /// Opens panel/file tab `key` in a new standalone desktop window.
+    fn pop_out_panel_tab(&mut self, _key: &str, _tx: &mut Tx) {}
 
     /// Whether a narrow mobile panel view (not Conversation, and uncovered by narrow drawers or
     /// Settings) is currently active and eligible to receive IME input.

@@ -214,7 +214,12 @@ fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page) -> u64 {
         Page::Enhancements => {
             (s.enhancements_status(), s.enhancements_servers_revision(), s.ponytail_status()).hash(&mut h)
         }
-        Page::Usage => (s.usage_revision(&s.settings_pages().server.key), s.settings_pages().usage_tab).hash(&mut h),
+        Page::Usage => (
+            s.usage_revision(&s.settings_pages().server.key),
+            s.settings_pages().usage_tab,
+            s.usage_include_other_harnesses(),
+        )
+            .hash(&mut h),
         Page::About => {
             let info = s.about_info();
             (

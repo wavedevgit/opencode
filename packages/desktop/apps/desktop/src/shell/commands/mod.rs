@@ -381,15 +381,23 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
             opencode_i18n::key!("rune.command.tab.popOut"),
             order::TAB_POP_OUT,
             |s, tx| {
-                if let Some(uid) = s.current_tab() {
-                    s.pop_out_tab(&uid, tx);
+                if let Some(uid) = s.current_tab()
+                    && s.pop_out_tab(&uid, tx)
+                {
+                    return;
+                }
+                if let crate::Route::Session { server, id } = (*s.route).clone() {
+                    s.open_session_in_new_window(&server, &id, tx);
                 }
             },
         )
         .describe(opencode_i18n::key!("rune.command.tab.popOut.description"))
         .section("general")
         .keybind("mod+alt+m")
-        .when(|s| s.current_tab().is_some_and(|uid| s.can_pop_out_tab(&uid))),
+        .when(|s| {
+            s.current_tab().is_some_and(|uid| s.can_pop_out_tab(&uid))
+                || (matches!(&*s.route, crate::Route::Session { .. }) && s.can_open_session_in_new_window())
+        }),
     );
     b.add_command(
         CommandEntry::<App>::from_key("reopen-tab", opencode_i18n::key!("command.tab.reopenClosed"), order::REOPEN_TAB, |s, tx| {

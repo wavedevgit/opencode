@@ -4,7 +4,10 @@
 //! chart, with a compatible server switcher menu per connected OpenCode server.
 
 mod fetch;
+mod harnesses;
 mod plugin_rpc;
+#[cfg(not(target_arch = "wasm32"))]
+mod probes;
 mod tokens;
 
 use std::collections::HashMap;
@@ -35,6 +38,13 @@ enum ModalState {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HarnessPref {
+    #[default]
+    Unloaded,
+    Loaded(bool),
+}
+
 #[derive(Default)]
 struct ServerEntry {
     snapshot: UsageSnapshot,
@@ -46,6 +56,7 @@ struct ServerEntry {
 struct SlotState {
     modal: ModalState,
     by_server: HashMap<ServerKey, ServerEntry>,
+    include_other_harnesses: HarnessPref,
 }
 
 static USAGE: Slot<SlotState> = Slot::new();
@@ -81,6 +92,32 @@ pub fn is_open(s: &App) -> bool {
     matches!(s.kernel.slots.get(&USAGE).modal, ModalState::Open { .. })
 }
 
+pub fn include_other_harnesses(s: &App) -> bool {
+    match s.kernel.slots.get(&USAGE).include_other_harnesses {
+        HarnessPref::Loaded(v) => v,
+        HarnessPref::Unloaded => harnesses::load_include_other_harnesses(),
+    }
+}
+
+fn ensure_harness_pref_loaded(s: &mut App) -> bool {
+    let slot = s.kernel.slots.get_mut(&USAGE);
+    match slot.include_other_harnesses {
+        HarnessPref::Loaded(v) => v,
+        HarnessPref::Unloaded => {
+            let v = harnesses::load_include_other_harnesses();
+            slot.include_other_harnesses = HarnessPref::Loaded(v);
+            v
+        }
+    }
+}
+
+pub fn set_include_other_harnesses(s: &mut App, enabled: bool, server: &ServerKey, tx: &mut Tx) {
+    s.kernel.slots.get_mut(&USAGE).include_other_harnesses = HarnessPref::Loaded(enabled);
+    harnesses::persist_include_other_harnesses(enabled);
+    refresh(s, server);
+    tx.instant();
+}
+
 fn resolve_server(s: &App, key: &ServerKey) -> Option<opencode_kit::client::Server> {
     if let Some(entry) = crate::servers::registry::visible(s).into_iter().find(|e| e.key() == *key)
         && let Some(srv) = crate::servers::registry::server_for(&entry.conn)
@@ -94,6 +131,7 @@ fn resolve_server(s: &App, key: &ServerKey) -> Option<opencode_kit::client::Serv
 }
 
 pub fn refresh(s: &mut App, server_key: &ServerKey) {
+    let include_harnesses = ensure_harness_pref_loaded(s);
     let generation = {
         let slot = s.kernel.slots.get_mut(&USAGE);
         let entry = slot.by_server.entry(server_key.clone()).or_default();
@@ -124,6 +162,7 @@ pub fn refresh(s: &mut App, server_key: &ServerKey) {
             let snap = opencode_kit::async_task::block_on_fast(fetch::fetch_for_server(
                 &srv,
                 active_dir.as_deref(),
+                include_harnesses,
             ));
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                 let slot = s.kernel.slots.get_mut(&USAGE);
@@ -140,7 +179,7 @@ pub fn refresh(s: &mut App, server_key: &ServerKey) {
     #[cfg(target_arch = "wasm32")]
     {
         let fut = async move {
-            let snap = fetch::fetch_for_server(&srv, active_dir.as_deref()).await;
+            let snap = fetch::fetch_for_server(&srv, active_dir.as_deref(), include_harnesses).await;
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                 let slot = s.kernel.slots.get_mut(&USAGE);
                 if let Some(entry) = slot.by_server.get_mut(&key)
@@ -156,8 +195,22 @@ pub fn refresh(s: &mut App, server_key: &ServerKey) {
     }
 }
 
+fn session_server(s: &App) -> ServerKey {
+    let candidate = match &*s.route {
+        crate::Route::Session { server, .. } => server.clone(),
+        _ => s
+            .current_tab()
+            .and_then(|uid| s.tabs.iter().find(|t| t.uid() == uid).map(|t| t.server.clone()))
+            .unwrap_or_else(|| crate::servers::runtime::active(s).clone()),
+    };
+    crate::servers::registry::visible(s)
+        .into_iter()
+        .find(|e| crate::servers::runtime::same_peer_key(&e.key(), &candidate))
+        .map_or(candidate, |e| e.key())
+}
+
 pub fn open(s: &mut App, tx: &mut Tx) {
-    let active = crate::servers::runtime::active(s).clone();
+    let active = session_server(s);
     s.kernel.slots.get_mut(&USAGE).modal = ModalState::Open { server: active.clone(), tab: UsageTab::Quotas };
     opencode_kernel::AppOverlays::on_overlay_opened(s, OVERLAY_ID, None);
     refresh(s, &active);
@@ -188,6 +241,14 @@ fn select_tab(s: &mut App, tab: UsageTab, tx: &mut Tx) {
         *cur = tab;
         tx.instant();
     }
+}
+
+fn toggle_other_harnesses(s: &mut App, enabled: bool, tx: &mut Tx) {
+    let server = match &s.kernel.slots.get(&USAGE).modal {
+        ModalState::Open { server, .. } => server.clone(),
+        ModalState::Closed => return,
+    };
+    set_include_other_harnesses(s, enabled, &server, tx);
 }
 
 fn open_server_menu(s: &mut App, tx: &mut Tx) {
@@ -284,6 +345,7 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     }
     header = header.child(refresh_btn).child(open_settings_btn).child(close_btn);
 
+    let include_harnesses = include_other_harnesses(s);
     let scroll_body = scroller("usage-dialog-scroll").hidden(
         col().w_full().grow(1.0).shrink().min_h(0.0),
         col()
@@ -292,7 +354,14 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
             .pb(16.0)
             .gap(4.0)
             .child(tab_bar::<App>(p, tab, select_tab))
-            .child(render_tab_content(p, &snap, tab, now_ms())),
+            .child(render_tab_content::<App>(
+                p,
+                &snap,
+                tab,
+                now_ms(),
+                include_harnesses,
+                toggle_other_harnesses,
+            )),
     );
 
     let card = dialog_card(p, DialogKind::Form)

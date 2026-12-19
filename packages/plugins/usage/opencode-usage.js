@@ -1,11 +1,18 @@
 // OpenCode Usage & Token Analytics server plugin
 // Zero external dependencies; read-only quota/balance & session token aggregation (zero user tokens spent).
 
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
 const VERSION = "1.0.0"
 const FETCH_TIMEOUT_MS = 6_000
 const CONSOLE_TIMEOUT_MS = 15_000
 const DEFAULT_CONSOLE_SERVER = "https://opencode.ai/console"
 const ANY_OBJECT_SCHEMA = { type: "object", additionalProperties: true }
+const MAX_SCAN_DEPTH = 6
+const MAX_FILES_PER_HARNESS = 200
+const MAX_SESSION_FILE_BYTES = 16 * 1024 * 1024
 
 /** Deterministic 8-char short ID derived from a credential ID (FNV-1a 32-bit hex). */
 export function shortId(raw) {
@@ -31,6 +38,19 @@ function asNumber(value) {
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value))
+}
+
+function formatUsd(val) {
+  if (val > 0 && val < 0.01) return "<$0.01"
+  return `$${val.toFixed(2)}`
+}
+
+function formatLifetimeLabel(lifetimeUsd, monthlyUsd = null) {
+  if (lifetimeUsd === null || !Number.isFinite(lifetimeUsd) || lifetimeUsd < 0) return null
+  if (monthlyUsd !== null && Number.isFinite(monthlyUsd) && monthlyUsd > 0) {
+    return `${formatUsd(monthlyUsd)} this month · ${formatUsd(lifetimeUsd)} lifetime`
+  }
+  return `${formatUsd(lifetimeUsd)} lifetime`
 }
 
 export function parseTimestampMs(value) {
@@ -396,6 +416,10 @@ async function probeOpenCode(fetchImpl, cred, usage) {
         unlimited: false,
       }
     }
+    if (totalSpent > 0) {
+      usage.lifetimeUsd = totalSpent
+      usage.lifetimeLabel = `${formatUsd(totalSpent)} spent`
+    }
   }
 
   usage.status = { kind: "ready" }
@@ -544,13 +568,18 @@ async function probeProvider(fetchImpl, now, cred, usage) {
         }
       }
       if (d?.extra_usage?.is_enabled === true) {
+        const usedExtra = asNumber(d.extra_usage.used_credits)
         usage.credits = {
           remaining: null,
-          used: asNumber(d.extra_usage.used_credits),
+          used: usedExtra,
           limit: asNumber(d.extra_usage.monthly_limit),
           currency: "USD",
           unit: null,
           unlimited: false,
+        }
+        if (usedExtra !== null && usedExtra > 0) {
+          usage.lifetimeUsd = usedExtra
+          usage.lifetimeLabel = `${formatUsd(usedExtra)} extra usage this month`
         }
       }
       usage.status = { kind: "ready" }
@@ -692,6 +721,8 @@ async function probeProvider(fetchImpl, now, cred, usage) {
             unit: null,
             unlimited: false,
           }
+          usage.lifetimeUsd = used
+          usage.lifetimeLabel = formatLifetimeLabel(used)
           usage.status = { kind: "ready" }
           return
         }
@@ -705,13 +736,19 @@ async function probeProvider(fetchImpl, now, cred, usage) {
       }
       const k = keyRes.data?.data
       if (k && typeof k === "object") {
+        const used = asNumber(k.usage)
+        const monthly = asNumber(k.usage_monthly)
         usage.credits = {
           remaining: asNumber(k.limit_remaining),
-          used: asNumber(k.usage),
+          used,
           limit: asNumber(k.limit),
           currency: "USD",
           unit: null,
           unlimited: false,
+        }
+        if (used !== null && used >= 0) {
+          usage.lifetimeUsd = used
+          usage.lifetimeLabel = formatLifetimeLabel(used, monthly)
         }
       }
       usage.status = { kind: "ready" }
@@ -728,13 +765,19 @@ async function probeProvider(fetchImpl, now, cred, usage) {
       }
       const first = Array.isArray(res.data?.balance_infos) ? res.data.balance_infos[0] : null
       if (first) {
+        const currency = typeof first.currency === "string" ? first.currency : "USD"
+        const used = asNumber(first.total_usage ?? first.used_balance)
         usage.credits = {
           remaining: asNumber(first.total_balance),
-          used: null,
+          used,
           limit: null,
-          currency: typeof first.currency === "string" ? first.currency : "USD",
+          currency,
           unit: null,
           unlimited: false,
+        }
+        if (used !== null && used >= 0 && currency.toUpperCase() === "USD") {
+          usage.lifetimeUsd = used
+          usage.lifetimeLabel = formatLifetimeLabel(used)
         }
       }
       usage.status = { kind: "ready" }
@@ -965,13 +1008,18 @@ async function probeProvider(fetchImpl, now, cred, usage) {
         usage.status = { kind: "error", message: `Vercel check failed (${res.error})` }
         return
       }
+      const totalUsed = asNumber(res.data?.total_used)
       usage.credits = {
         remaining: asNumber(res.data?.balance),
-        used: asNumber(res.data?.total_used),
+        used: totalUsed,
         limit: null,
         currency: "USD",
         unit: null,
         unlimited: false,
+      }
+      if (totalUsed !== null && totalUsed >= 0) {
+        usage.lifetimeUsd = totalUsed
+        usage.lifetimeLabel = formatLifetimeLabel(totalUsed)
       }
       usage.status = { kind: "ready" }
       return
@@ -985,13 +1033,18 @@ async function probeProvider(fetchImpl, now, cred, usage) {
         usage.status = { kind: "error", message: `Requesty check failed (${res.error})` }
         return
       }
+      const totalUsed = asNumber(res.data?.total_used ?? res.data?.spent)
       usage.credits = {
         remaining: asNumber(res.data?.balance ?? res.data?.credits),
-        used: null,
+        used: totalUsed,
         limit: null,
         currency: "USD",
         unit: null,
         unlimited: false,
+      }
+      if (totalUsed !== null && totalUsed >= 0) {
+        usage.lifetimeUsd = totalUsed
+        usage.lifetimeLabel = formatLifetimeLabel(totalUsed)
       }
       usage.status = { kind: "ready" }
       return
@@ -1007,13 +1060,22 @@ async function probeProvider(fetchImpl, now, cred, usage) {
         return
       }
       const raw = asNumber(res.data?.credit_balance)
+      const rawUsed = asNumber(res.data?.credit_used ?? res.data?.total_spent)
+      const usedUsd =
+        res.data?.credit_used !== undefined && rawUsed !== null
+          ? rawUsed / 10_000
+          : rawUsed
       usage.credits = {
         remaining: raw !== null ? raw / 10_000 : null,
-        used: null,
+        used: usedUsd,
         limit: null,
         currency: "USD",
         unit: null,
         unlimited: false,
+      }
+      if (usedUsd !== null && usedUsd >= 0) {
+        usage.lifetimeUsd = usedUsd
+        usage.lifetimeLabel = formatLifetimeLabel(usedUsd)
       }
       usage.status = { kind: "ready" }
       return
@@ -1123,10 +1185,366 @@ function addTokens(dst, src) {
   dst.cacheWrite += src.cacheWrite
 }
 
+function inferProviderFromModel(modelId, fallbackProvider) {
+  const m = String(modelId ?? "").toLowerCase()
+  if (m.includes("claude")) return "anthropic"
+  if (m.includes("gpt") || m.includes("codex") || /^o[134](-|$)/.test(m)) return "openai"
+  if (m.includes("gemini")) return "google"
+  if (m.includes("deepseek")) return "deepseek"
+  if (m.includes("kimi") || m.includes("moonshot")) return "moonshot"
+  return fallbackProvider
+}
+
+function truncateTitle(raw) {
+  const clean = String(raw ?? "").replace(/\s+/g, " ").trim()
+  if (!clean) return ""
+  return clean.length > 80 ? `${clean.slice(0, 77)}…` : clean
+}
+
+function extractTextContent(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === "string" && part.trim()) return part
+      if (part && typeof part === "object" && typeof part.text === "string" && part.text.trim()) {
+        return part.text
+      }
+    }
+  }
+  return ""
+}
+
+function walkBoundedFiles(rootDir, matchFile, maxDepth = MAX_SCAN_DEPTH, maxFiles = MAX_FILES_PER_HARNESS) {
+  const found = []
+  function visit(dir, depth) {
+    if (depth > maxDepth || found.length >= maxFiles) return
+    let entries
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (found.length >= maxFiles) return
+      if (entry.isSymbolicLink()) continue
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        visit(full, depth + 1)
+      } else if (entry.isFile() && matchFile(full, entry.name)) {
+        try {
+          const st = fs.statSync(full)
+          if (st.size > 0 && st.size <= MAX_SESSION_FILE_BYTES) {
+            found.push({ filePath: full, mtimeMs: Math.trunc(st.mtimeMs) })
+          }
+        } catch {}
+      }
+    }
+  }
+  visit(rootDir, 0)
+  return found
+}
+
+function parseClaudeCodeFile(filePath, mtimeMs) {
+  let raw
+  try {
+    raw = fs.readFileSync(filePath, "utf8")
+  } catch {
+    return null
+  }
+  const byMessageId = new Map()
+  const anonymous = []
+  const modelTotals = new Map()
+  let title = ""
+  let updated = mtimeMs
+  let sessionId = path.basename(filePath, ".jsonl")
+
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let obj
+    try {
+      obj = JSON.parse(trimmed)
+    } catch {
+      continue
+    }
+    if (!obj || typeof obj !== "object") continue
+    if (typeof obj.sessionId === "string" && obj.sessionId) sessionId = obj.sessionId
+    const ts = parseTimestampMs(obj.timestamp)
+    if (ts !== null && ts > updated) updated = ts
+
+    if (!title && typeof obj.summary === "string" && obj.summary.trim()) {
+      title = truncateTitle(obj.summary)
+    }
+    if (!title && (obj.type === "user" || obj.message?.role === "user")) {
+      const text = extractTextContent(obj.message?.content ?? obj.content)
+      if (text) title = truncateTitle(text)
+    }
+
+    const msg = obj.message && typeof obj.message === "object" ? obj.message : null
+    const usage = msg?.usage && typeof msg.usage === "object" ? msg.usage : null
+    if (!usage) continue
+
+    const counts = {
+      input: Math.max(0, Math.trunc(asNumber(usage.input_tokens) ?? 0)),
+      output: Math.max(0, Math.trunc(asNumber(usage.output_tokens) ?? 0)),
+      reasoning: 0,
+      cacheRead: Math.max(0, Math.trunc(asNumber(usage.cache_read_input_tokens) ?? 0)),
+      cacheWrite: Math.max(0, Math.trunc(asNumber(usage.cache_creation_input_tokens) ?? 0)),
+    }
+    if (tokenTotal(counts) === 0) continue
+
+    const model = typeof msg.model === "string" && msg.model ? msg.model : "claude"
+    if (typeof msg.id === "string" && msg.id) {
+      byMessageId.set(msg.id, { model, counts })
+    } else {
+      anonymous.push({ model, counts })
+    }
+  }
+
+  const totals = emptyTokenCounts()
+  for (const item of [...byMessageId.values(), ...anonymous]) {
+    addTokens(totals, item.counts)
+    modelTotals.set(item.model, (modelTotals.get(item.model) ?? 0) + tokenTotal(item.counts))
+  }
+  if (tokenTotal(totals) === 0) return null
+
+  let primaryModel = "claude"
+  let best = -1
+  for (const [m, n] of modelTotals.entries()) {
+    if (n > best) {
+      best = n
+      primaryModel = m
+    }
+  }
+
+  return {
+    id: `claude:${sessionId}`,
+    title: title || path.basename(filePath, ".jsonl"),
+    harness: "Claude Code",
+    model: { providerID: inferProviderFromModel(primaryModel, "anthropic"), id: primaryModel },
+    tokens: {
+      input: totals.input,
+      output: totals.output,
+      reasoning: totals.reasoning,
+      cache: { read: totals.cacheRead, write: totals.cacheWrite },
+    },
+    cost: 0,
+    time: { updated },
+  }
+}
+
+function extractCodexUsageObject(u) {
+  if (!u || typeof u !== "object") return null
+  const input = Math.max(0, Math.trunc(asNumber(u.input_tokens) ?? 0))
+  const output = Math.max(0, Math.trunc(asNumber(u.output_tokens) ?? 0))
+  const cacheRead = Math.max(0, Math.trunc(asNumber(u.cached_input_tokens ?? u.cache_read_input_tokens) ?? 0))
+  const reasoning = Math.max(0, Math.trunc(asNumber(u.reasoning_output_tokens) ?? 0))
+  const counts = { input, output, reasoning, cacheRead, cacheWrite: 0 }
+  return tokenTotal(counts) > 0 ? counts : null
+}
+
+function parseCodexFile(filePath, mtimeMs) {
+  let raw
+  try {
+    raw = fs.readFileSync(filePath, "utf8")
+  } catch {
+    return null
+  }
+  let sessionId = path.basename(filePath, ".jsonl")
+  let title = ""
+  let model = "codex"
+  let updated = mtimeMs
+  let cumulativeTotals = null
+  const summedTotals = emptyTokenCounts()
+
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let obj
+    try {
+      obj = JSON.parse(trimmed)
+    } catch {
+      continue
+    }
+    if (!obj || typeof obj !== "object") continue
+    const ts = parseTimestampMs(obj.timestamp)
+    if (ts !== null && ts > updated) updated = ts
+
+    const payload = obj.payload && typeof obj.payload === "object" ? obj.payload : null
+    if (obj.type === "session_meta" && payload) {
+      if (typeof payload.id === "string" && payload.id) sessionId = payload.id
+      if (!title && typeof payload.cwd === "string" && payload.cwd) {
+        title = truncateTitle(path.basename(payload.cwd))
+      }
+    }
+    if (typeof payload?.model === "string" && payload.model) model = payload.model
+    else if (typeof obj.model === "string" && obj.model) model = obj.model
+
+    if (!title && obj.type === "response_item" && payload?.role === "user") {
+      const text = extractTextContent(payload.content)
+      if (text) title = truncateTitle(text)
+    }
+
+    const info = payload?.info && typeof payload.info === "object" ? payload.info : null
+    if (typeof info?.model === "string" && info.model) model = info.model
+
+    const totalUsage = extractCodexUsageObject(info?.total_token_usage ?? obj.total_token_usage)
+    if (totalUsage) {
+      if (!cumulativeTotals || tokenTotal(totalUsage) >= tokenTotal(cumulativeTotals)) {
+        cumulativeTotals = totalUsage
+      }
+      continue
+    }
+
+    const stepUsage = extractCodexUsageObject(
+      info?.last_token_usage ?? payload?.usage ?? obj.usage ?? obj.token_count,
+    )
+    if (stepUsage) addTokens(summedTotals, stepUsage)
+  }
+
+  const totals = cumulativeTotals ?? summedTotals
+  if (tokenTotal(totals) === 0) return null
+
+  return {
+    id: `codex:${sessionId}`,
+    title: title || path.basename(filePath, ".jsonl"),
+    harness: "Codex",
+    model: { providerID: inferProviderFromModel(model, "openai"), id: model },
+    tokens: {
+      input: totals.input,
+      output: totals.output,
+      reasoning: totals.reasoning,
+      cache: { read: totals.cacheRead, write: totals.cacheWrite },
+    },
+    cost: 0,
+    time: { updated },
+  }
+}
+
+function parseGeminiCliFile(filePath, mtimeMs) {
+  let raw
+  try {
+    raw = fs.readFileSync(filePath, "utf8")
+  } catch {
+    return null
+  }
+  let data
+  try {
+    data = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!data || typeof data !== "object" || !Array.isArray(data.messages)) return null
+
+  const totals = emptyTokenCounts()
+  const modelTotals = new Map()
+  let title = typeof data.summary === "string" ? truncateTitle(data.summary) : ""
+  let updated = parseTimestampMs(data.lastUpdated ?? data.startTime) ?? mtimeMs
+
+  for (const m of data.messages) {
+    if (!m || typeof m !== "object") continue
+    const ts = parseTimestampMs(m.timestamp)
+    if (ts !== null && ts > updated) updated = ts
+    if (!title && (m.type === "user" || m.role === "user")) {
+      const text = extractTextContent(m.content)
+      if (text) title = truncateTitle(text)
+    }
+    const tok = m.tokens && typeof m.tokens === "object" ? m.tokens : null
+    if (!tok) continue
+    const counts = {
+      input: Math.max(0, Math.trunc(asNumber(tok.input) ?? 0)),
+      output: Math.max(0, Math.trunc(asNumber(tok.output) ?? 0)),
+      reasoning: Math.max(0, Math.trunc(asNumber(tok.thoughts) ?? 0)),
+      cacheRead: Math.max(0, Math.trunc(asNumber(tok.cached) ?? 0)),
+      cacheWrite: 0,
+    }
+    if (tokenTotal(counts) === 0) continue
+    addTokens(totals, counts)
+    const model = typeof m.model === "string" && m.model ? m.model : "gemini"
+    modelTotals.set(model, (modelTotals.get(model) ?? 0) + tokenTotal(counts))
+  }
+
+  if (tokenTotal(totals) === 0) return null
+
+  let primaryModel = "gemini"
+  let best = -1
+  for (const [m, n] of modelTotals.entries()) {
+    if (n > best) {
+      best = n
+      primaryModel = m
+    }
+  }
+
+  const sessionId =
+    typeof data.sessionId === "string" && data.sessionId ? data.sessionId : path.basename(filePath, ".json")
+
+  return {
+    id: `gemini:${sessionId}`,
+    title: title || path.basename(filePath, ".json"),
+    harness: "Gemini CLI",
+    model: { providerID: inferProviderFromModel(primaryModel, "google"), id: primaryModel },
+    tokens: {
+      input: totals.input,
+      output: totals.output,
+      reasoning: totals.reasoning,
+      cache: { read: totals.cacheRead, write: totals.cacheWrite },
+    },
+    cost: 0,
+    time: { updated },
+  }
+}
+
+export function scanOtherHarnessSessions(options = {}) {
+  const home = typeof options.homeDir === "string" && options.homeDir ? options.homeDir : os.homedir()
+  if (!home) return []
+  const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH
+  const maxFiles = options.maxFiles ?? MAX_FILES_PER_HARNESS
+  const sessions = []
+
+  const claudeRoot = path.join(home, ".claude", "projects")
+  for (const f of walkBoundedFiles(claudeRoot, (_, name) => name.endsWith(".jsonl"), maxDepth, maxFiles)) {
+    const parsed = parseClaudeCodeFile(f.filePath, f.mtimeMs)
+    if (parsed) sessions.push(parsed)
+  }
+
+  const codexRoot = path.join(home, ".codex", "sessions")
+  for (const f of walkBoundedFiles(codexRoot, (_, name) => name.endsWith(".jsonl"), maxDepth, maxFiles)) {
+    const parsed = parseCodexFile(f.filePath, f.mtimeMs)
+    if (parsed) sessions.push(parsed)
+  }
+
+  const geminiRoot = path.join(home, ".gemini", "tmp")
+  for (const f of walkBoundedFiles(
+    geminiRoot,
+    (full, name) => name.endsWith(".json") && path.basename(path.dirname(full)) === "chats",
+    maxDepth,
+    maxFiles,
+  )) {
+    const parsed = parseGeminiCliFile(f.filePath, f.mtimeMs)
+    if (parsed) sessions.push(parsed)
+  }
+
+  return sessions
+}
+
+const HARNESS_ORDER = ["OpenCode", "Claude Code", "Codex", "Gemini CLI"]
+
+function sortHarnesses(set) {
+  return Array.from(set).sort((a, b) => {
+    const ia = HARNESS_ORDER.indexOf(a)
+    const ib = HARNESS_ORDER.indexOf(b)
+    if (ia !== -1 && ib !== -1) return ia - ib
+    if (ia !== -1) return -1
+    if (ib !== -1) return 1
+    return a.localeCompare(b)
+  })
+}
+
 export function aggregateTokenUsage(models, sessions) {
   const catalog = buildModelCatalog(models)
   const totals = emptyTokenCounts()
   const byModelMap = new Map()
+  const harnessSet = new Set()
   const sessionRows = []
   let totalSessions = 0
   let estimatedApiUsd = 0
@@ -1148,6 +1566,7 @@ export function aggregateTokenUsage(models, sessions) {
 
       const id = typeof s.id === "string" ? s.id : ""
       const title = typeof s.title === "string" ? s.title.trim() : ""
+      const harness = typeof s.harness === "string" && s.harness.trim() ? s.harness.trim() : "OpenCode"
       const provider = (typeof s.model?.providerID === "string" ? s.model.providerID : "unknown").toLowerCase()
       const modelId = typeof s.model?.id === "string" ? s.model.id : "unknown"
       const updated = Math.trunc(asNumber(s.time?.updated ?? s.time?.created) ?? 0)
@@ -1158,6 +1577,7 @@ export function aggregateTokenUsage(models, sessions) {
       const est = recorded > 0 ? Math.max(recorded, estRaw) : estRaw
 
       totalSessions += 1
+      harnessSet.add(harness)
       addTokens(totals, tokens)
       estimatedApiUsd += est
       recordedCostUsd += recorded
@@ -1183,6 +1603,7 @@ export function aggregateTokenUsage(models, sessions) {
       sessionRows.push({
         id,
         title,
+        harness,
         provider,
         modelId,
         updated,
@@ -1203,6 +1624,7 @@ export function aggregateTokenUsage(models, sessions) {
     totals,
     estimatedApiUsd,
     recordedCostUsd,
+    harnesses: sortHarnesses(harnessSet),
     byModel,
     sessions: sessionRows,
   }
@@ -1229,6 +1651,7 @@ export function createUsageController(options) {
   const listSessions = options.listSessions
   const fetchImpl = options.fetch ?? globalThis.fetch
   const now = options.now ?? (() => Date.now())
+  const homeDir = options.homeDir
 
   async function collectCredentials() {
     const integrations = unwrapData(await listIntegrations())
@@ -1318,6 +1741,7 @@ export function createUsageController(options) {
 
   async function snapshot(input = {}) {
     const includeTokens = input?.includeTokens !== false
+    const includeOtherHarnesses = input?.includeOtherHarnesses === true
 
     const [creds, tokens] = await Promise.all([
       collectCredentials(),
@@ -1333,13 +1757,17 @@ export function createUsageController(options) {
                 .then(unwrapData)
                 .catch(() => []),
             ])
-            return aggregateTokenUsage(models, sessions)
+            const allSessions = includeOtherHarnesses
+              ? [...sessions, ...scanOtherHarnessSessions({ homeDir })]
+              : sessions
+            return aggregateTokenUsage(models, allSessions)
           })()
         : Promise.resolve({
             totalSessions: 0,
             totals: emptyTokenCounts(),
             estimatedApiUsd: 0,
             recordedCostUsd: 0,
+            harnesses: [],
             byModel: [],
             sessions: [],
           }),
@@ -1367,6 +1795,8 @@ export function createUsageController(options) {
           status: { kind: "ready" },
           windows: [],
           credits: null,
+          lifetimeUsd: null,
+          lifetimeLabel: null,
         }
         await probeProvider(fetchImpl, now, cred, usage)
         return [key, { id: sid, usage }]

@@ -1,7 +1,7 @@
 //! Aggregates session token usage, cache stats, models used, and estimated API pricing (as if
 //! paid at standard API rates) from `GET /api/session` + `GET /api/model`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use opencode_feature_settings::pages::usage_tokens::{
@@ -144,85 +144,150 @@ fn parse_tokens(v: &Value) -> TokenCounts {
     }
 }
 
-pub async fn fetch_token_usage(srv: &Server, timeout: Duration) -> TokenUsageSummary {
+fn sort_harnesses(set: BTreeSet<String>) -> Vec<String> {
+    const ORDER: &[&str] = &["OpenCode", "Claude Code", "Codex", "Gemini CLI"];
+    let mut out: Vec<String> = set.into_iter().collect();
+    out.sort_by(|a, b| {
+        let ia = ORDER.iter().position(|&x| x == a).unwrap_or(usize::MAX);
+        let ib = ORDER.iter().position(|&x| x == b).unwrap_or(usize::MAX);
+        ia.cmp(&ib).then_with(|| a.cmp(b))
+    });
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_session(
+    summary: &mut TokenUsageSummary,
+    models_map: &mut BTreeMap<(String, String), ModelUsageRow>,
+    harnesses: &mut BTreeSet<String>,
+    catalog: &HashMap<String, Rates>,
+    id: String,
+    title: String,
+    harness: String,
+    provider: String,
+    model_id: String,
+    updated: i64,
+    tokens: TokenCounts,
+    recorded: f64,
+) {
+    if tokens.total() == 0 && recorded <= 0.0 {
+        return;
+    }
+    let rates = lookup_rates(catalog, &provider, &model_id);
+    let est = if recorded > 0.0 {
+        recorded.max(rates.estimate(&tokens))
+    } else {
+        rates.estimate(&tokens)
+    };
+
+    summary.total_sessions = summary.total_sessions.saturating_add(1);
+    summary.totals.add_assign(&tokens);
+    summary.estimated_api_usd += est;
+    summary.recorded_cost_usd += recorded;
+    harnesses.insert(harness.clone());
+
+    let entry = models_map
+        .entry((provider.clone(), model_id.clone()))
+        .or_insert_with(|| ModelUsageRow {
+            provider: provider.clone(),
+            model_id: model_id.clone(),
+            sessions: 0,
+            tokens: TokenCounts::default(),
+            estimated_api_usd: 0.0,
+            recorded_cost_usd: 0.0,
+        });
+    entry.sessions = entry.sessions.saturating_add(1);
+    entry.tokens.add_assign(&tokens);
+    entry.estimated_api_usd += est;
+    entry.recorded_cost_usd += recorded;
+
+    summary.sessions.push(SessionUsageRow {
+        id,
+        title,
+        harness,
+        provider,
+        model_id,
+        updated,
+        tokens,
+        estimated_api_usd: est,
+        recorded_cost_usd: recorded,
+    });
+}
+
+pub async fn fetch_token_usage(
+    srv: &Server,
+    timeout: Duration,
+    include_other_harnesses: bool,
+) -> TokenUsageSummary {
     let catalog = srv
         .call_within("GET", "/api/model", None, timeout)
         .await
         .map(|v| parse_model_rates(&v))
         .unwrap_or_default();
 
-    let Ok(sessions_val) = srv.call_within("GET", "/api/session", None, timeout).await else {
-        return TokenUsageSummary::default();
-    };
-    let Some(arr) = sessions_val.get("data").and_then(Value::as_array).or_else(|| sessions_val.as_array()) else {
-        return TokenUsageSummary::default();
-    };
-
     let mut summary = TokenUsageSummary::default();
     let mut models_map: BTreeMap<(String, String), ModelUsageRow> = BTreeMap::new();
+    let mut harnesses: BTreeSet<String> = BTreeSet::new();
 
-    for s in arr {
-        let tokens = parse_tokens(s);
-        let recorded = s.get("cost").and_then(as_f64).unwrap_or(0.0);
-        if tokens.total() == 0 && recorded <= 0.0 {
-            continue;
+    if let Ok(sessions_val) = srv.call_within("GET", "/api/session", None, timeout).await
+        && let Some(arr) = sessions_val.get("data").and_then(Value::as_array).or_else(|| sessions_val.as_array())
+    {
+        for s in arr {
+            let tokens = parse_tokens(s);
+            let recorded = s.get("cost").and_then(as_f64).unwrap_or(0.0);
+            let id = s.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let title = s.get("title").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+            let model = s.get("model");
+            let provider = model
+                .and_then(|m| m.get("providerID"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let model_id = model
+                .and_then(|m| m.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let updated = s
+                .get("time")
+                .and_then(|t| t.get("updated").or_else(|| t.get("created")))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+
+            record_session(
+                &mut summary,
+                &mut models_map,
+                &mut harnesses,
+                &catalog,
+                id,
+                title,
+                "OpenCode".to_owned(),
+                provider,
+                model_id,
+                updated,
+                tokens,
+                recorded,
+            );
         }
-        let id = s.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
-        let title = s.get("title").and_then(Value::as_str).unwrap_or("").trim().to_owned();
-        let model = s.get("model");
-        let provider = model
-            .and_then(|m| m.get("providerID"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_ascii_lowercase();
-        let model_id = model
-            .and_then(|m| m.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        let updated = s
-            .get("time")
-            .and_then(|t| t.get("updated").or_else(|| t.get("created")))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+    }
 
-        let rates = lookup_rates(&catalog, &provider, &model_id);
-        let est = if recorded > 0.0 {
-            recorded.max(rates.estimate(&tokens))
-        } else {
-            rates.estimate(&tokens)
-        };
-
-        summary.total_sessions = summary.total_sessions.saturating_add(1);
-        summary.totals.add_assign(&tokens);
-        summary.estimated_api_usd += est;
-        summary.recorded_cost_usd += recorded;
-
-        let entry = models_map
-            .entry((provider.clone(), model_id.clone()))
-            .or_insert_with(|| ModelUsageRow {
-                provider: provider.clone(),
-                model_id: model_id.clone(),
-                sessions: 0,
-                tokens: TokenCounts::default(),
-                estimated_api_usd: 0.0,
-                recorded_cost_usd: 0.0,
-            });
-        entry.sessions = entry.sessions.saturating_add(1);
-        entry.tokens.add_assign(&tokens);
-        entry.estimated_api_usd += est;
-        entry.recorded_cost_usd += recorded;
-
-        summary.sessions.push(SessionUsageRow {
-            id,
-            title,
-            provider,
-            model_id,
-            updated,
-            tokens,
-            estimated_api_usd: est,
-            recorded_cost_usd: recorded,
-        });
+    if include_other_harnesses {
+        for hs in super::harnesses::scan_local_harnesses() {
+            record_session(
+                &mut summary,
+                &mut models_map,
+                &mut harnesses,
+                &catalog,
+                hs.id,
+                hs.title,
+                hs.harness,
+                hs.provider,
+                hs.model_id,
+                hs.updated,
+                hs.tokens,
+                0.0,
+            );
+        }
     }
 
     let mut by_model: Vec<ModelUsageRow> = models_map.into_values().collect();
@@ -231,6 +296,7 @@ pub async fn fetch_token_usage(srv: &Server, timeout: Duration) -> TokenUsageSum
             .total_cmp(&a.estimated_api_usd)
             .then_with(|| b.tokens.total().cmp(&a.tokens.total()))
     });
+    summary.harnesses = sort_harnesses(harnesses);
     summary.by_model = by_model;
     summary.sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
     summary

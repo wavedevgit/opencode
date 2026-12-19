@@ -114,5 +114,6 @@ pub const DIAG_INSPECT_CAPTURE: u16 = 537;
 pub const MCP_TOGGLE: u16 = 540;
 pub const TEXT_RENDERING_CYCLE: u16 = 550;
 pub const USAGE_VIEW: u16 = 555;
+pub const SFTP_VIEW: u16 = 556;
 #[cfg(feature = "perf-monitor")]
 pub const PERF_TOGGLE: u16 = 560;
