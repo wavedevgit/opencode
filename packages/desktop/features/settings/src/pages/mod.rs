@@ -3,6 +3,7 @@
 //! `.settings-tab-header`, `.settings-tab-body`, sections, lists, rows and their controls.
 
 pub mod about;
+pub mod acp_harnesses;
 pub mod appearance;
 pub mod console_link;
 pub mod enhancements;

@@ -118,14 +118,16 @@ pub fn set_include_other_harnesses(s: &mut App, enabled: bool, server: &ServerKe
     tx.instant();
 }
 
-fn resolve_server(s: &App, key: &ServerKey) -> Option<opencode_kit::client::Server> {
+fn resolve_server(s: &App, key: &ServerKey) -> Option<(opencode_kit::client::Server, bool)> {
     if let Some(entry) = crate::servers::registry::visible(s).into_iter().find(|e| e.key() == *key)
         && let Some(srv) = crate::servers::registry::server_for(&entry.conn)
     {
-        return Some(srv);
+        return Some((srv, entry.conn.is_local_builtin()));
     }
-    if *key == *crate::servers::runtime::active(s) {
-        return s.live_server_cloned();
+    if *key == *crate::servers::runtime::active(s)
+        && let Some(srv) = s.live_server_cloned()
+    {
+        return Some((srv, true));
     }
     None
 }
@@ -141,7 +143,7 @@ pub fn refresh(s: &mut App, server_key: &ServerKey) {
         entry.snapshot.error = None;
         entry.generation
     };
-    let Some(srv) = resolve_server(s, server_key) else {
+    let Some((srv, is_local)) = resolve_server(s, server_key) else {
         let slot = s.kernel.slots.get_mut(&USAGE);
         if let Some(entry) = slot.by_server.get_mut(server_key)
             && entry.generation == generation
@@ -161,6 +163,7 @@ pub fn refresh(s: &mut App, server_key: &ServerKey) {
         let _ = std::thread::Builder::new().name("usage-fetch".into()).spawn(move || {
             let snap = opencode_kit::async_task::block_on_fast(fetch::fetch_for_server(
                 &srv,
+                is_local,
                 active_dir.as_deref(),
                 include_harnesses,
             ));
@@ -179,7 +182,7 @@ pub fn refresh(s: &mut App, server_key: &ServerKey) {
     #[cfg(target_arch = "wasm32")]
     {
         let fut = async move {
-            let snap = fetch::fetch_for_server(&srv, active_dir.as_deref(), include_harnesses).await;
+            let snap = fetch::fetch_for_server(&srv, is_local, active_dir.as_deref(), include_harnesses).await;
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                 let slot = s.kernel.slots.get_mut(&USAGE);
                 if let Some(entry) = slot.by_server.get_mut(&key)

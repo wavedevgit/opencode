@@ -11,7 +11,30 @@
 //! back: the window it leaves empty closes, and let go on the desktop, the window moves there
 //! instead.
 
+/// Cross-window in-app drag payload for moving a tab between OpenCode Enhanced windows
+/// (works natively on Wayland via Rune's `wl_data_device` `app_drag` session).
+#[derive(Clone, Debug)]
+pub(crate) struct CrossWindowTabDrag {
+    pub source_window_id: String,
+    pub tab_uid: String,
+    pub title: String,
+}
+
+/// Cross-window in-app drag payload for moving a detached file back into a main OpenCode Enhanced
+/// window (works natively on Wayland via Rune's `wl_data_device` `app_drag` session).
+#[derive(Clone, Debug)]
+pub(crate) struct CrossWindowFileDrag {
+    pub source_window_id: String,
+    pub path: String,
+    pub name: String,
+}
+
 /// Browsers run single-window, so tab tear-out is disabled on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn attach_cross_window_drop_target(el: rune::El) -> rune::El {
+    el
+}
+
 #[cfg(target_arch = "wasm32")]
 impl crate::App {
     #[inline]
@@ -61,13 +84,28 @@ impl crate::App {
     ) -> bool {
         false
     }
+
+    #[inline]
+    pub(crate) fn dock_tab_to_recent_window(&mut self, _uid: &str, _tx: &mut rune::Tx) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(crate) fn narrow_tab_drag(&mut self, _d: &mut rune::Drag, _tx: &mut rune::Tx) {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn attach_cross_window_drop_target(el: rune::El) -> rune::El {
+    native::attach_cross_window_drop_target(el)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use rune::{AppHandle, Tx, WindowHandle};
+    use rune::{AppHandle, DragPayload, El, PayloadHover, PayloadHoverPhase, PointerEvent, Tx, WindowHandle};
     use rune_kit::shell::{TabTearMove, TabTearOut};
     use session_view::composer::mode::{Event as ModeEvent, Mode as ComposerMode};
+
+    use super::{CrossWindowFileDrag, CrossWindowTabDrag};
 
     use super::super::open::{Seed, open};
     use super::super::store::{self, Frame};
@@ -81,12 +119,34 @@ mod native {
         #[default]
         Idle,
         Out(Out),
+        /// Native Wayland tear-out preview (no global pointer coordinates): renders a Chrome-style
+        /// floating window preview card under the pointer while torn off the strip.
+        Wayland {
+            title: String,
+            at: [f32; 2],
+            dock_back: bool,
+            /// Whether releasing right now will commit the pop-out / dock-back action.
+            ready: bool,
+            /// True when driven by `TabStrip` (`self.gestures.tab_drag`); false when driven by
+            /// the lone-tab or narrow-titlebar drag handler.
+            from_strip: bool,
+        },
     }
 
     impl Tear {
         /// Whether `(server, id)` (`draft = true` for a draft tab) is currently torn out in flight.
         pub fn dragging(&self, server: &opencode_kit::servers::ServerKey, id: &str, draft: bool) -> bool {
             matches!(self, Self::Out(out) if out.tab.is_draft() == draft && out.tab.is(server, id))
+        }
+
+        /// Active Wayland floating window preview `(title, window_point, dock_back, ready)`.
+        pub fn wayland_preview(&self) -> Option<(&str, [f32; 2], bool, bool)> {
+            match self {
+                Self::Wayland { title, at, dock_back, ready, .. } => {
+                    Some((title.as_str(), *at, *dock_back, *ready))
+                }
+                _ => None,
+            }
         }
     }
 
@@ -124,11 +184,27 @@ mod native {
         /// The strip's tear-out gesture, on each move while the button is down.
         pub(crate) fn tear_move(&mut self, m: TabTearMove, tx: &mut Tx) {
             let Some(point) = m.screen_point else {
-                // On Wayland (no global pointer coordinates), detach immediately the moment the
-                // tab crosses the tear threshold (`m.torn == true`), just like Chrome.
-                if m.torn && self.can_pop_out_tab(&m.id) {
-                    self.gestures.tab_drag.cancel();
-                    self.pop_out_tab(&m.id, tx);
+                // On Wayland (no global pointer coordinates), show a Chrome-style floating window
+                // preview card under the pointer while torn off the strip; dragging back onto the
+                // strip hides the preview and cancels cleanly.
+                if m.torn {
+                    let title = self
+                        .tab(&m.id)
+                        .map(|t| {
+                            let label = t.title.trim();
+                            if label.is_empty() { "New session".to_owned() } else { label.to_owned() }
+                        })
+                        .unwrap_or_else(|| "Tab".to_owned());
+                    let dock_back = self.tabs.len() == 1 && self.other_windows();
+                    let zoom = self.effective_zoom().max(0.25);
+                    let at = [m.window_point[0] / zoom, m.window_point[1] / zoom];
+                    self.window.tear = Tear::Wayland { title, at, dock_back, ready: true, from_strip: true };
+                    tx.instant();
+                } else if matches!(self.window.tear, Tear::Wayland { .. }) {
+                    self.window.tear = Tear::Idle;
+                    tx.instant();
+                } else {
+                    tx.live_only();
                 }
                 return;
             };
@@ -166,19 +242,22 @@ mod native {
 
         /// The button came up with the tab off the strip.
         pub(crate) fn tear_release(&mut self, t: TabTearOut, tx: &mut Tx) {
-            // On Wayland (and compositors without global pointer coordinates), `screen_point` is
-            // `None`. Detach the torn tab directly into a new focused standalone window (Chromium
-            // style) instead of silently cancelling the drag.
+            // On Wayland (no global pointer coordinates):
+            // - 2+ tabs: pop the tab out into a new standalone window.
+            // - 1 tab with another main window open: dock the tab back into the most recently
+            //   focused other window and close this window (Chromium merge-back).
             let Some(point) = t.screen_point else {
                 self.tear_back();
-                self.pop_out_tab(&t.id, tx);
+                if self.can_pop_out_tab(&t.id) {
+                    self.pop_out_tab(&t.id, tx);
+                }
                 return;
             };
             let out = match std::mem::take(&mut self.window.tear) {
                 Tear::Out(out) => out,
                 // No window followed the pointer: open one where it let go (falling back to
                 // compositor placement if window placement is unavailable).
-                Tear::Idle => {
+                Tear::Idle | Tear::Wayland { .. } => {
                     let Some(tab) = self.tab(&t.id).cloned() else { return };
                     if let Some(target) = target(point, &[&self.window.id]) {
                         return self.move_tab_to(tab, target, tx);
@@ -229,7 +308,11 @@ mod native {
         /// `poll`: a gesture that ended without a release (Escape, the window losing focus) takes
         /// its window back.
         pub(crate) fn poll_tear(&mut self) {
-            if matches!(self.window.tear, Tear::Out(_)) && !self.gestures.tab_drag.torn_out() {
+            let strip_tear = matches!(
+                self.window.tear,
+                Tear::Out(_) | Tear::Wayland { from_strip: true, .. }
+            );
+            if strip_tear && !self.gestures.tab_drag.torn_out() {
                 self.tear_back();
             }
         }
@@ -363,6 +446,140 @@ mod native {
                 return self.pop_out_tab(&uid, tx);
             }
             self.open_session_window_keep_open(server, id)
+        }
+
+        /// Dragging a lone popped-out tab or the narrow titlebar's tab name:
+        /// - On a lone popped-out tab (`tabs.len() == 1 && other_windows()`), you must drag it
+        ///   **outside** the window bounds (toward the other window) to arm dock-back; releasing
+        ///   inside the window cancels cleanly.
+        /// - On a multi-tab narrow window (`tabs.len() > 1`), pulling `15pt` off the titlebar
+        ///   arms popping out into a new standalone window with only that tab.
+        pub(crate) fn narrow_tab_drag(&mut self, d: &mut rune::Drag, tx: &mut Tx) {
+            if tx.button() != rune::PointerButton::Primary {
+                return;
+            }
+            let Some(uid) = self.current_tab().or_else(|| self.tabs.first().map(Tab::uid)) else {
+                tx.live_only();
+                return;
+            };
+            if !self.can_tear() {
+                tx.live_only();
+                return;
+            }
+            let lone_dock = self.tabs.len() == 1 && self.other_windows();
+            match d.phase {
+                rune::Phase::Down => {
+                    tx.live_only();
+                }
+                rune::Phase::Move => {
+                    if d.dx.hypot(d.dy) < 4.0 {
+                        tx.live_only();
+                        return;
+                    }
+                    let zoom = self.effective_zoom().max(0.25);
+                    let raw = d.window_point();
+                    let at = [raw[0] / zoom, raw[1] / zoom];
+                    let outside = outside_window(raw, zoom);
+                    let was_ready = matches!(self.window.tear, Tear::Wayland { ready: true, .. });
+                    let ready = if lone_dock {
+                        outside
+                    } else if was_ready {
+                        outside || d.dy.abs() > 10.0
+                    } else {
+                        outside || d.dy.abs() >= 15.0
+                    };
+                    let show_card = lone_dock || ready;
+                    if show_card {
+                        let title = self
+                            .tab(&uid)
+                            .map(|t| {
+                                let label = t.title.trim();
+                                if label.is_empty() { "New session".to_owned() } else { label.to_owned() }
+                            })
+                            .unwrap_or_else(|| "Tab".to_owned());
+                        self.window.tear = Tear::Wayland {
+                            title,
+                            at,
+                            dock_back: lone_dock,
+                            ready,
+                            from_strip: false,
+                        };
+                        tx.instant();
+                    } else if !matches!(self.window.tear, Tear::Idle) {
+                        self.window.tear = Tear::Idle;
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                }
+                rune::Phase::Up => {
+                    let was_ready = matches!(self.window.tear, Tear::Wayland { ready: true, .. });
+                    self.tear_back();
+                    if !was_ready || d.cancelled() {
+                        tx.instant();
+                        return;
+                    }
+                    if let Some(point) = d.screen_point() {
+                        if let Some(tab) = self.tab(&uid).cloned()
+                            && let Some(target) = target(point, &[&self.window.id])
+                        {
+                            self.move_tab_to(tab, target, tx);
+                            return;
+                        }
+                    }
+                    if self.can_pop_out_tab(&uid) {
+                        self.pop_out_tab(&uid, tx);
+                    } else if lone_dock {
+                        self.dock_tab_to_recent_window(&uid, tx);
+                    }
+                    tx.instant();
+                }
+            }
+        }
+
+        /// Transfers tab `uid` from this window into `target_window_id` (optionally at strip
+        /// coordinates `at`), focusing the target window and closing this window if it becomes
+        /// empty. Called when a cross-window `CrossWindowTabDrag` payload drops onto another
+        /// OpenCode Enhanced window.
+        pub(crate) fn transfer_tab_to_window(
+            &mut self,
+            uid: &str,
+            target_window_id: &str,
+            at: Option<[f32; 2]>,
+            tx: &mut Tx,
+        ) -> bool {
+            let Some(tab) = self.tab(uid).cloned() else {
+                return false;
+            };
+            let target = OPEN.with(|o| {
+                o.borrow()
+                    .iter()
+                    .find(|w| w.life.saved() && w.id == target_window_id)
+                    .map(|w| Target {
+                        id: w.id.clone(),
+                        handle: w.handle.clone(),
+                        app: w.app.clone(),
+                        at,
+                    })
+            });
+            let Some(target) = target else {
+                return false;
+            };
+            self.move_tab_to(tab, target, tx);
+            true
+        }
+
+        /// Moves tab `uid` into the most recently focused other main window (via the tab context
+        /// menu).
+        pub(crate) fn dock_tab_to_recent_window(&mut self, uid: &str, tx: &mut Tx) -> bool {
+            let Some(tab) = self.tab(uid).cloned() else {
+                return false;
+            };
+            let Some(target) = recent_other_window(&self.window.id) else {
+                return false;
+            };
+            self.move_tab_to(tab, target, tx);
+            true
         }
 
         /// Sends `tab` to the window under the pointer, where it joins the strip, and drops it here.
@@ -522,6 +739,22 @@ mod native {
 
     type OpenWindow = (String, WindowHandle, AppHandle<App>, Option<[f32; 4]>, u64);
 
+    /// Most recently focused other saved main window (for docking a tab back on Wayland or via
+    /// the tab context menu).
+    fn recent_other_window(exclude_id: &str) -> Option<Target> {
+        let mut open: Vec<(String, WindowHandle, AppHandle<App>, u64)> = OPEN.with(|o| {
+            o.borrow()
+                .iter()
+                .filter(|w| w.life.saved() && w.id != exclude_id)
+                .map(|w| (w.id.clone(), w.handle.clone(), w.app.clone(), w.focused))
+                .collect()
+        });
+        open.sort_by_key(|w| std::cmp::Reverse(w.3));
+        open.into_iter()
+            .next()
+            .map(|(id, handle, app, _)| Target { id, handle, app, at: None })
+    }
+
     /// The front-most window, other than `skip`, under desktop point `point` (`at` set when the
     /// point is on its strip).
     fn target(point: (i32, i32), skip: &[&str]) -> Option<Target> {
@@ -536,6 +769,115 @@ mod native {
             let size = [p.content_size.0 as f32 / s, p.content_size.1 as f32 / s];
             let (on_strip, inside) = hit(at, strip, size);
             inside.then(|| Target { id, handle, app, at: on_strip.then_some(at) })
+        })
+    }
+
+    /// Whether pointer `raw` (window pixels/points before zoom division) has left the current
+    /// window's bounds (indicating the user dragged the tab toward another window).
+    fn outside_window(raw: [f32; 2], zoom: f32) -> bool {
+        let pt = [raw[0] / zoom, raw[1] / zoom];
+        if let Some(r) = rune::memo::layout("window-column") {
+            pt[0] < r[0] || pt[1] < r[1] || pt[0] > r[0] + r[2] || pt[1] > r[1] + r[3]
+        } else {
+            pt[0] < 0.0 || pt[1] < 0.0
+        }
+    }
+
+    /// Closes an auxiliary/detached window by its window ID (used when a detached file is dropped
+    /// back onto a main window).
+    pub(super) fn close_window_by_id(window_id: &str) {
+        let handle = OPEN.with(|o| {
+            o.borrow()
+                .iter()
+                .find(|w| w.id == window_id)
+                .map(|w| w.handle.clone())
+        });
+        if let Some(handle) = handle {
+            handle.close();
+        }
+    }
+
+    /// Attaches cross-window payload drop handling onto a main window's root element so tabs and
+    /// detached files dragged from another OpenCode Enhanced window can hover over the tab strip
+    /// (opening a live gap) and drop directly into this window — including on native Wayland.
+    pub(super) fn attach_cross_window_drop_target(el: El) -> El {
+        // Keep a 0×0 non-inert `drag_out` sentinel mounted so Rune's Wayland host binds
+        // `wl_data_device` and the pointer-button serial listener BEFORE the user presses a tab
+        // (required for `wl_data_device.start_drag` to carry the press serial).
+        let keepalive = rune::el()
+            .key("wayland-app-drag-serial-keepalive")
+            .size(0.0, 0.0)
+            .drag_out(|_: &App| None);
+        el.child(keepalive)
+            .accepts_payload(|s: &App, payload: &DragPayload| {
+            if let Some(tab) = payload.downcast_ref::<CrossWindowTabDrag>() {
+                return tab.source_window_id != s.window.id;
+            }
+            if let Some(file) = payload.downcast_ref::<CrossWindowFileDrag>() {
+                return file.source_window_id != s.window.id;
+            }
+            false
+        })
+        .on_payload_hover(|s: &mut App, hover: &PayloadHover, tx: &mut Tx| {
+            if !hover.payload().is::<CrossWindowTabDrag>() {
+                return;
+            }
+            match hover.phase() {
+                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                    let at = hover.point().map(|p| [p.window_x, p.window_y]);
+                    let on_strip = at.filter(|pt| {
+                        let slack = 15.0;
+                        s.window.strip.is_some_and(|r| {
+                            pt[0] >= r[0] - slack
+                                && pt[0] <= r[0] + r[2] + slack
+                                && pt[1] >= r[1] - slack
+                                && pt[1] <= r[1] + r[3] + slack
+                        })
+                    });
+                    s.tab_incoming(on_strip, tx);
+                }
+                PayloadHoverPhase::Leave => {
+                    s.tab_incoming(None, tx);
+                }
+            }
+        })
+        .on_payload_drop(|s: &mut App, payload: &DragPayload, point: PointerEvent, tx: &mut Tx| {
+            if let Some(tab) = payload.downcast_ref::<CrossWindowTabDrag>() {
+                let target_id = s.window.id.clone();
+                let source_id = tab.source_window_id.clone();
+                let tab_uid = tab.tab_uid.clone();
+                let pt = [point.window_x, point.window_y];
+                let on_strip = s.window.strip.is_some_and(|r| {
+                    let slack = 15.0;
+                    pt[0] >= r[0] - slack
+                        && pt[0] <= r[0] + r[2] + slack
+                        && pt[1] >= r[1] - slack
+                        && pt[1] <= r[1] + r[3] + slack
+                });
+                let at = on_strip.then_some(pt);
+                let source_app = OPEN.with(|o| {
+                    o.borrow()
+                        .iter()
+                        .find(|w| w.id == source_id)
+                        .map(|w| w.app.clone())
+                });
+                if let Some(source_app) = source_app {
+                    source_app.update(move |src, src_tx| {
+                        src.transfer_tab_to_window(&tab_uid, &target_id, at, src_tx);
+                    });
+                }
+                tx.instant();
+                return;
+            }
+            if let Some(file) = payload.downcast_ref::<CrossWindowFileDrag>() {
+                let tab_key = crate::files::data::file_tab_key(&file.path);
+                s.open_side_tab(&tab_key, None, false, true, tx);
+                if let Some(me) = super::super::handle(&s.window.id) {
+                    me.focus();
+                }
+                close_window_by_id(&file.source_window_id);
+                tx.instant();
+            }
         })
     }
 

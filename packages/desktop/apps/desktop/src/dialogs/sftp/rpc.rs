@@ -19,30 +19,6 @@ pub struct SftpEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SftpProfile {
-    pub id: String,
-    pub name: String,
-    pub host: String,
-    pub port: Option<u16>,
-    pub user: Option<String>,
-    pub identity_file: Option<String>,
-    pub source: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum ConnectionMode {
-    #[default]
-    Server,
-    SshProfile(String),
-    SshAdHoc {
-        host: String,
-        port: Option<u16>,
-        user: Option<String>,
-        identity_file: Option<String>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RpcError {
     PluginMissing,
     Message(String),
@@ -154,31 +130,6 @@ pub fn join_remote_path(dir: &str, name: &str) -> String {
     format!("{}{sep}{name}", base.trim_end_matches(['/', '\\']))
 }
 
-fn attach_mode(input: &mut Map<String, Value>, mode: &ConnectionMode) {
-    match mode {
-        ConnectionMode::Server => {
-            input.insert("mode".to_owned(), Value::String("server".to_owned()));
-        }
-        ConnectionMode::SshProfile(profile_id) => {
-            input.insert("mode".to_owned(), Value::String("ssh".to_owned()));
-            input.insert("profileId".to_owned(), Value::String(profile_id.clone()));
-        }
-        ConnectionMode::SshAdHoc { host, port, user, identity_file } => {
-            input.insert("mode".to_owned(), Value::String("ssh".to_owned()));
-            input.insert("host".to_owned(), Value::String(host.clone()));
-            if let Some(p) = port {
-                input.insert("port".to_owned(), Value::from(*p));
-            }
-            if let Some(u) = user.as_deref().filter(|s| !s.is_empty()) {
-                input.insert("user".to_owned(), Value::String(u.to_owned()));
-            }
-            if let Some(id) = identity_file.as_deref().filter(|s| !s.is_empty()) {
-                input.insert("identityFile".to_owned(), Value::String(id.to_owned()));
-            }
-        }
-    }
-}
-
 fn extract_error_message(json_body: Option<&Value>, text_body: &str, status: u16) -> String {
     if let Some(val) = json_body {
         for key in ["message", "error"] {
@@ -255,25 +206,8 @@ fn parse_entry(v: &Value) -> Option<SftpEntry> {
     Some(SftpEntry { name, path, is_dir, size, modified })
 }
 
-fn parse_profile(v: &Value) -> Option<SftpProfile> {
-    let obj = v.as_object()?;
-    let id = obj.get("id").and_then(Value::as_str)?.to_owned();
-    let host = obj.get("host").and_then(Value::as_str)?.to_owned();
-    let name = obj.get("name").and_then(Value::as_str).unwrap_or(&host).to_owned();
-    let port = obj.get("port").and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok());
-    let user = obj.get("user").and_then(Value::as_str).map(str::to_owned);
-    let identity_file = obj.get("identityFile").and_then(Value::as_str).map(str::to_owned);
-    let source = obj.get("source").and_then(Value::as_str).unwrap_or("saved").to_owned();
-    Some(SftpProfile { id, name, host, port, user, identity_file, source })
-}
-
-pub async fn list_dir(
-    srv: &Server,
-    mode: &ConnectionMode,
-    path: &str,
-) -> Result<(String, Vec<SftpEntry>), RpcError> {
+pub async fn list_dir(srv: &Server, path: &str) -> Result<(String, Vec<SftpEntry>), RpcError> {
     let mut input = Map::new();
-    attach_mode(&mut input, mode);
     if !path.trim().is_empty() {
         input.insert("path".to_owned(), Value::String(path.trim().to_owned()));
     }
@@ -291,13 +225,8 @@ pub async fn list_dir(
     Ok((resolved_path, entries))
 }
 
-pub async fn download_file(
-    srv: &Server,
-    mode: &ConnectionMode,
-    remote_path: &str,
-) -> Result<(String, Vec<u8>), RpcError> {
+pub async fn download_file(srv: &Server, remote_path: &str) -> Result<(String, Vec<u8>), RpcError> {
     let mut input = Map::new();
-    attach_mode(&mut input, mode);
     input.insert("remotePath".to_owned(), Value::String(remote_path.to_owned()));
     let out = call_rpc(srv, "download", input, TRANSFER_TIMEOUT).await?;
     let name = out
@@ -313,15 +242,84 @@ pub async fn download_file(
     Ok((name, bytes))
 }
 
+pub struct FolderEntry {
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub bytes: Vec<u8>,
+}
+
+pub async fn download_folder(srv: &Server, remote_path: &str) -> Result<(String, Vec<FolderEntry>), RpcError> {
+    let mut input = Map::new();
+    input.insert("remotePath".to_owned(), Value::String(remote_path.to_owned()));
+    let out = call_rpc(srv, "downloadFolder", input, TRANSFER_TIMEOUT).await?;
+    let name = out
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
+        .unwrap_or("folder")
+        .to_owned();
+    let arr = out
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::Message("Server did not return folder contents.".to_owned()))?;
+    let mut entries = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        let Some(rel_path) = obj.get("relPath").and_then(Value::as_str) else { continue };
+        if rel_path.is_empty()
+            || rel_path.starts_with('/')
+            || rel_path.starts_with('\\')
+            || rel_path.split(['/', '\\']).any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            continue;
+        }
+        let is_dir = obj.get("isDir").and_then(Value::as_bool).unwrap_or(false);
+        let bytes = if is_dir {
+            Vec::new()
+        } else {
+            let encoded = obj.get("contentBase64").and_then(Value::as_str).unwrap_or("");
+            base64_decode(encoded).map_err(RpcError::Message)?
+        };
+        entries.push(FolderEntry { rel_path: rel_path.to_owned(), is_dir, bytes });
+    }
+    Ok((name, entries))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_folder_entries(
+    dest_parent: &std::path::Path,
+    folder_name: &str,
+    entries: &[FolderEntry],
+) -> Result<(usize, std::path::PathBuf), RpcError> {
+    let root_dir = dest_parent.join(folder_name);
+    std::fs::create_dir_all(&root_dir)
+        .map_err(|e| RpcError::Message(format!("Could not create {}: {e}", root_dir.display())))?;
+    let mut file_count = 0usize;
+    for entry in entries {
+        let target = root_dir.join(&entry.rel_path);
+        if entry.is_dir {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| RpcError::Message(format!("Could not create folder: {e}")))?;
+        } else {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| RpcError::Message(format!("Could not create folder: {e}")))?;
+            }
+            std::fs::write(&target, &entry.bytes)
+                .map_err(|e| RpcError::Message(format!("Could not write file: {e}")))?;
+            file_count += 1;
+        }
+    }
+    Ok((file_count, root_dir))
+}
+
 pub async fn upload_file(
     srv: &Server,
-    mode: &ConnectionMode,
     remote_dir: &str,
     file_name: &str,
     bytes: &[u8],
 ) -> Result<String, RpcError> {
     let mut input = Map::new();
-    attach_mode(&mut input, mode);
     input.insert("remoteDir".to_owned(), Value::String(remote_dir.to_owned()));
     input.insert("fileName".to_owned(), Value::String(file_name.to_owned()));
     input.insert("contentBase64".to_owned(), Value::String(base64_encode(bytes)));
@@ -334,64 +332,19 @@ pub async fn upload_file(
     Ok(remote_path)
 }
 
-pub async fn create_folder(
-    srv: &Server,
-    mode: &ConnectionMode,
-    remote_path: &str,
-) -> Result<String, RpcError> {
+pub async fn create_folder(srv: &Server, remote_path: &str) -> Result<String, RpcError> {
     let mut input = Map::new();
-    attach_mode(&mut input, mode);
     input.insert("remotePath".to_owned(), Value::String(remote_path.to_owned()));
     let out = call_rpc(srv, "mkdir", input, RPC_TIMEOUT).await?;
     Ok(out.get("remotePath").and_then(Value::as_str).unwrap_or(remote_path).to_owned())
 }
 
-pub async fn list_profiles(srv: &Server) -> Result<Vec<SftpProfile>, RpcError> {
+pub async fn rename_entry(srv: &Server, old_path: &str, new_path: &str) -> Result<String, RpcError> {
     let mut input = Map::new();
-    input.insert("action".to_owned(), Value::String("list".to_owned()));
-    let out = call_rpc(srv, "profiles", input, RPC_TIMEOUT).await?;
-    let profiles = out
-        .get("profiles")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(parse_profile).collect())
-        .unwrap_or_default();
-    Ok(profiles)
-}
-
-pub async fn save_profile(
-    srv: &Server,
-    name: &str,
-    host: &str,
-    port: Option<u16>,
-    user: Option<&str>,
-    identity_file: Option<&str>,
-) -> Result<(SftpProfile, Vec<SftpProfile>), RpcError> {
-    let mut input = Map::new();
-    input.insert("action".to_owned(), Value::String("save".to_owned()));
-    if !name.trim().is_empty() {
-        input.insert("name".to_owned(), Value::String(name.trim().to_owned()));
-    }
-    input.insert("host".to_owned(), Value::String(host.trim().to_owned()));
-    if let Some(p) = port {
-        input.insert("port".to_owned(), Value::from(p));
-    }
-    if let Some(u) = user.filter(|s| !s.trim().is_empty()) {
-        input.insert("user".to_owned(), Value::String(u.trim().to_owned()));
-    }
-    if let Some(id) = identity_file.filter(|s| !s.trim().is_empty()) {
-        input.insert("identityFile".to_owned(), Value::String(id.trim().to_owned()));
-    }
-    let out = call_rpc(srv, "profiles", input, RPC_TIMEOUT).await?;
-    let profile = out
-        .get("profile")
-        .and_then(parse_profile)
-        .ok_or_else(|| RpcError::Message("Could not read saved SSH host.".to_owned()))?;
-    let profiles = out
-        .get("profiles")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(parse_profile).collect())
-        .unwrap_or_default();
-    Ok((profile, profiles))
+    input.insert("oldPath".to_owned(), Value::String(old_path.to_owned()));
+    input.insert("newPath".to_owned(), Value::String(new_path.to_owned()));
+    let out = call_rpc(srv, "rename", input, RPC_TIMEOUT).await?;
+    Ok(out.get("newPath").and_then(Value::as_str).unwrap_or(new_path).to_owned())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -418,9 +371,8 @@ pub async fn install_sftp_plugin(
         for dir in dirs {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-            let target = dir.join("opencode-sftp.js");
-            std::fs::write(&target, source)
-                .map_err(|e| format!("Could not write {}: {e}", target.display()))?;
+            let target = dir.join("opencode-sftp.ts");
+            opencode_kit::plugin_install::write(&target, source)?;
         }
         std::thread::sleep(Duration::from_millis(650));
         return Ok(());
@@ -428,7 +380,7 @@ pub async fn install_sftp_plugin(
 
     let encoded = base64_encode(source.as_bytes());
     let script = format!(
-        "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mkdir -p \"$CFG\" \"$ALT\"; printf '%s' '{encoded}' | base64 -d | tee \"$CFG/opencode-sftp.js\" \"$ALT/opencode-sftp.js\" >/dev/null"
+        "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mkdir -p \"$CFG\" \"$ALT\"; for D in \"$CFG\" \"$ALT\"; do if [ -f \"$D/opencode-sftp.js\" ]; then test ! -e \"$D/opencode-sftp.js.pre-typescript\"; fi; done; printf '%s' '{encoded}' | base64 -d | tee \"$CFG/opencode-sftp.ts.installing\" \"$ALT/opencode-sftp.ts.installing\" >/dev/null; for D in \"$CFG\" \"$ALT\"; do mv \"$D/opencode-sftp.ts.installing\" \"$D/opencode-sftp.ts\"; if [ -f \"$D/opencode-sftp.js\" ]; then mv \"$D/opencode-sftp.js\" \"$D/opencode-sftp.js.pre-typescript\"; fi; done"
     );
     let body = json!({ "command": script, "timeout": 20_000 });
     let (status, json_body, text_body) = srv

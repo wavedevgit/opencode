@@ -20,6 +20,8 @@ pub mod pairing;
 pub mod path;
 pub mod persistent_pty;
 pub mod plain_error;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plugin_install;
 pub mod project;
 pub mod prompt;
 pub mod pty;

@@ -595,16 +595,68 @@ fn strip(
                     s.reorder_visible_tabs(&order, r.from, r.to);
                 }
             });
+        let lone_cross_window = !sel_mod && s.tabs.len() == 1 && s.other_windows() && s.can_tear();
+        if lone_cross_window && let Some(tab) = s.tabs.first() {
+            let title = {
+                let l = tab.title.trim();
+                if l.is_empty() { "New session".to_owned() } else { l.to_owned() }
+            };
+            let uid_for_close = tab.uid();
+            let close_btn = el()
+                .key("lone-tab-close")
+                .role("button")
+                .label("Close tab")
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .center()
+                .hover(p.hover)
+                .on_press(move |s: &mut App, tx: &mut Tx| s.close_tab(&uid_for_close, tx))
+                .child(icon(&ic::CLOSE_SMALL, 11.0).color(p.icon_muted));
+            let single_tab = row()
+                .key("lone-cross-window-tab")
+                .h(28.0)
+                .max_w(240.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(p.bg_base)
+                .border(1.0, p.border_muted)
+                .no_window_drag()
+                .on_drag(|s: &mut App, d: &mut rune::Drag, tx: &mut Tx| s.narrow_tab_drag(d, tx))
+                .child(
+                    text(title)
+                        .font(rune::TextStyle::new(13.0, 530.0).lh(16.0))
+                        .color(p.text)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(close_btn);
+            let strip_el = row()
+                .key(key.to_owned())
+                .h(28.0)
+                .center_y()
+                .child(single_tab);
+            return if track_layout {
+                strip_el.on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
+                    tx.live_only();
+                    s.strip_laid_out(r);
+                })
+            } else {
+                strip_el
+            };
+        }
         if !sel_mod {
             strip = strip.drag_state(&s.gestures.tab_drag, |s: &mut App| &mut s.gestures.tab_drag);
         }
-        // A tab pulled off the strip opens in a window of its own (`windows::tear`): 36 across a
-        // horizontal strip, 48 out of a vertical one. The only tab goes too while another window can
-        // take it.
+        // A tab pulled off the strip opens in a window of its own (`windows::tear`).
         if s.can_tear() && !sel_mod {
-            let detach_distance = if vertical { 48.0 } else { 36.0 };
+            // Match Chromium's `TabDragController::kVerticalDetachMagnetism` (15 px).
+            let detach_distance = if vertical { 24.0 } else { 15.0 };
+            let reattach_distance = if vertical { 16.0 } else { 10.0 };
             strip = strip
-                .tear_out(Some(TearOutSpec { detach_distance, lone: true, ..TearOutSpec::default() }))
+                .tear_out(Some(TearOutSpec { detach_distance, reattach_distance, lone: true }))
                 .on_tear_move(|s: &mut App, m, tx| s.tear_move(m, tx))
                 .on_tear_out(|s: &mut App, t, tx| s.tear_release(t, tx));
         }

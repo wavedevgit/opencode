@@ -454,6 +454,7 @@ pub fn tsconfig() -> String {
     "target": "ES2022",
     "module": "Preserve",
     "moduleResolution": "Bundler",
+    "moduleDetection": "force",
     "jsx": "react",
     "jsxFactory": "__rune_jsx",
     "jsxFragmentFactory": "__rune_frag",

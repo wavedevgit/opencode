@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { describe, test } from "node:test"
-import { createAutoResumeController, parseResetAt } from "./opencode-auto-resume.js"
+import { createAutoResumeController, parseResetAt } from "./opencode-auto-resume.ts"
 
 function makeTempState() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-auto-resume-test-"))

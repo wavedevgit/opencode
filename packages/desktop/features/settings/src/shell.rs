@@ -211,9 +211,13 @@ fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page) -> u64 {
         )
             .hash(&mut h),
         Page::Experimental => opencode_ui::keymap::overrides::version().hash(&mut h),
-        Page::Enhancements => {
-            (s.enhancements_status(), s.enhancements_servers_revision(), s.ponytail_status()).hash(&mut h)
-        }
+        Page::Enhancements => (
+            s.enhancements_status(),
+            s.enhancements_servers_revision(),
+            s.ponytail_status(),
+            s.acp_harnesses_revision(),
+        )
+            .hash(&mut h),
         Page::Usage => (
             s.usage_revision(&s.settings_pages().server.key),
             s.settings_pages().usage_tab,

@@ -20,6 +20,7 @@ mod chrome;
 mod composer;
 mod draft;
 pub(crate) mod draft_location;
+pub(crate) mod file_window;
 mod header;
 mod header_fit;
 pub(crate) mod home;
@@ -44,6 +45,7 @@ pub(crate) mod splash;
 pub(crate) mod tab_strip;
 pub(crate) mod tab_preview;
 mod titlebar;
+pub(crate) mod window_controls;
 mod window_slots;
 
 pub(crate) use chrome::*;
@@ -52,6 +54,7 @@ use regions::{
     automations_region, draft_region, home_region, pin_to_main, project_servers_stamp,
     settings_region, shell_region_stamp, sidebar_region,
 };
+pub(crate) use file_window::window_title as file_window_title;
 pub(crate) use settings_window::window_title as settings_window_title;
 pub(crate) use tab_strip::tab_strip;
 pub(super) use window_slots::resolve_window_slots;
@@ -189,7 +192,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // The caption buttons line up with the titlebar row at every zoom; on macOS the traffic
     // lights move to the layout's titlebar (or the 42 pt Settings window bar, `opencode#67759`).
     if cfg!(target_os = "macos") {
-        cx.set_titlebar(if s.window.is_settings() {
+        cx.set_titlebar(if s.window.is_aux() {
             settings_mac_titlebar()
         } else {
             mac_titlebar(layout, zoom, chrome().bottom)
@@ -235,6 +238,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             crate::stories::page(s, p, st)
         }
         None if s.window.is_settings() => settings_window::shell(s, cx),
+        None if s.window.is_file() => file_window::shell(s, cx),
         None if crate::servers::connect_screen::should_show(s) => crate::servers::connect_screen::view(s, p, cx),
         None => shell(s, cx, zoom),
     };
@@ -656,6 +660,7 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
     // The subagent activity list and its full-window dismiss layer mount on this column,
     // outside the page. It also owns the side and bottom panes, so drops there reach the prompt.
     let window = crate::dropzone::screen(window, covered);
+    let window = crate::windows::tear::attach_cross_window_drop_target(window);
     let window = if p.bg_deep.a < 1.0 { window.fill(p.bg_deep) } else { window };
     // The web app's `#root` is `p-px` (`packages/app/index.html`; Desktop's renderer isn't): the
     // whole shell sits 1 pt in from the page's edges, and the panels' shadows end there, as `<main>`'s

@@ -37,6 +37,8 @@ pub struct Seed {
     /// The moving drafts in shell mode, which they keep.
     shell: Vec<String>,
     default_dir: String,
+    /// Open with the sidebar collapsed so a popped-out tab window shows only that tab.
+    hide_sidebar: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,6 +53,7 @@ impl Seed {
             tabs,
             route,
             default_dir: (*s.default_dir).clone(),
+            hide_sidebar: true,
         }
     }
 }
@@ -166,13 +169,11 @@ impl App {
     pub(crate) fn new_in(mut w: Window) -> App {
         let seed = w.seed.take();
         let settings_target = w.settings_target.take();
+        let file_target = w.file_target.take();
         let mut app = App::new_window(w);
-        if let Some(seed) = seed {
-            app.plant(seed);
-        }
-        if let Some((page, server)) = settings_target {
-            app.open_settings_window_target(page, server);
-        }
+        if let Some(seed) = seed { app.plant(seed); }
+        if let Some((page, server)) = settings_target { app.open_settings_window_target(page, server); }
+        if let Some(target) = file_target { app.init_file_window(target); }
         app
     }
 
@@ -192,6 +193,9 @@ impl App {
             self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(id, Mode::Shell);
         }
         *self.route = seed.route;
+        if seed.hide_sidebar {
+            *self.sidebar_open = false;
+        }
         // Before the window's first turn: the page's server's copy comes in for this, and goes back.
         peer::in_turn(self, |s| {
             s.set_media_fetch();
@@ -559,7 +563,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
     w.placement.set(super::placement::Placement::opening(frame.as_ref()));
     w.scale = display_scale(frame.as_ref()).unwrap_or(0.0);
     let wayland = super::placement::is_wayland_displays(&DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()));
-    let (id, life, is_settings) = (w.id.clone(), w.life, w.is_settings());
+    let (id, life, is_settings, is_aux) = (w.id.clone(), w.life, w.is_settings(), w.is_aux());
     // What this window's view read from layout when it last rested or closed: its first view
     // is given the same rects, and runs once when the layout agrees with them.
     let layout = life.saved().then(|| (store::load_layout(&id), id.clone()));
@@ -582,7 +586,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
     let app = crate::rune_app(app_spec).init_send(
         move || match boot {
             BootHandoff::Loaded(prewarmed) => prewarmed,
-            BootHandoff::Unloaded => PrewarmedWindowBoot::load(&boot_id, is_settings),
+            BootHandoff::Unloaded => PrewarmedWindowBoot::load(&boot_id, is_aux),
         },
         move |boot| {
             let mut app = App::new_in_prewarmed(w, boot);
@@ -597,7 +601,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
         .on_window_released(move |_| preview_rel.on_window_released());
     // The saved layout's titlebar before the window exists: the first frame is drawn once.
     #[cfg(target_os = "macos")]
-    let app = app.titlebar(if is_settings { crate::view::settings_mac_titlebar() } else { crate::view::saved_mac_titlebar() });
+    let app = app.titlebar(if is_aux { crate::view::settings_mac_titlebar() } else { crate::view::saved_mac_titlebar() });
     let handle = app.handle();
     let ready = handle.clone();
     let mut motion_log = crate::motion_log::Log::default();
@@ -625,9 +629,8 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
                 s.launch.inbox_wake = Some(wake);
                 #[cfg(not(target_arch = "wasm32"))]
                 s.workspace_panes.browser.host.set_message_waker(browser);
-                if s.window.is_settings() {
-                    tx.set_title(crate::view::settings_window_title());
-                }
+                if s.window.is_settings() { tx.set_title(crate::view::settings_window_title()); }
+                else if s.window.is_file() { tx.set_title(crate::view::file_window_title(s)); }
                 crate::launch::ready(s, tx)
             })
         })
@@ -683,7 +686,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
         })
         .on_close_request(|s, tx| {
             #[cfg(not(target_arch = "wasm32"))]
-            if !s.window.is_settings() && !cfg!(target_os = "macos") && !s.other_windows() && s.defer_last_close(tx) {
+            if !s.window.is_aux() && !cfg!(target_os = "macos") && !s.other_windows() && s.defer_last_close(tx) {
                 return rune::CloseResponse::Defer;
             }
             rune::CloseResponse::Close
@@ -699,7 +702,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
                 crate::windows::quit_saved(&s.window.id);
                 return;
             }
-            if !s.window.is_settings() {
+            if !s.window.is_aux() {
                 crate::plugin_host::on_app_before_quit(Some(s));
                 crate::background_notice::on_quit(s);
                 // Before the state is saved: stop any in-flight engine download and either detach
@@ -732,7 +735,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
             s.save_on_quit();
         })
         .on_close(|s, _| {
-            let is_quit = !s.window.is_settings() && (rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows()));
+            let is_quit = !s.window.is_aux() && (rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows()));
             if is_quit {
                 crate::plugin_host::on_app_before_quit(Some(s));
                 crate::background_notice::on_quit(s);
@@ -740,7 +743,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
                 browser_pane::installer::quit();
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if !s.window.is_settings() && (is_quit || !s.other_windows()) {
+            if !s.window.is_aux() && (is_quit || !s.other_windows()) {
                 if !cfg!(target_os = "macos")
                     && is_quit
                     && crate::updater::handoff_quit()
@@ -778,12 +781,9 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
         .on_rest(crate::App::rest);
     let mut spec = WindowSpec::from_app(format!("window-{id}"), app)
         .ambient_fps(crate::AMBIENT_FPS)
-        .unfocused_fps(if is_settings { crate::SETTINGS_UNFOCUSED_FPS } else { crate::UNFOCUSED_FPS });
-    // A harness's launch on the visible desktop: a process the user didn't start can't come to
-    // the front, so its window would open behind theirs, covered, and stop drawing. Above every
-    // window instead, without taking the focus.
+        .unfocused_fps(if is_aux { crate::SETTINGS_UNFOCUSED_FPS } else { crate::UNFOCUSED_FPS });
     spec.options.always_on_top = crate::flag("--launch-trace-on-top");
-    if is_settings {
+    if is_aux {
         spec.options.min_size = Some((420.0, 360.0));
     }
     spec = super::placement::apply_frame(spec, frame, wayland);

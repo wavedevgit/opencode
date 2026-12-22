@@ -275,12 +275,13 @@ fn is_waiting_shell(p: &Part) -> bool {
     if !matches!(t.status, ToolStatus::Running | ToolStatus::Pending) {
         return false;
     }
+    let sum = t.payload.summary();
     if crate::activity::rules::current_name(&t.name) == "shell" {
-        return true;
+        return sum.input.input_background != Some(true);
     }
     t.name == "execute"
         && t.status == ToolStatus::Running
-        && t.payload.summary().execute().is_some_and(|e| e.has_running_shell)
+        && sum.execute().is_some_and(|e| e.has_running_shell)
 }
 
 fn running(p: &Part) -> Option<Call> {
@@ -290,6 +291,7 @@ fn running(p: &Part) -> Option<Call> {
     }
     let sum = t.payload.summary();
     Some(match crate::activity::rules::current_name(&t.name) {
+        "shell" if sum.input.input_background == Some(true) => return None,
         "shell" => Call::Shell,
         "wait" => Call::Wait,
         "subagent" if sum.input.input_background == Some(true) => return None,

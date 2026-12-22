@@ -561,7 +561,7 @@ for (const m of allTracked.filter((f) => /^(apps|crates|features)\/[^/]+\/Cargo\
   }
 }
 
-// 11d: Built-in Psychoscript JS plugins (directories with plugin.toml) use CommonJS (no ESM import/export)
+// 11d: Built-in Psychoscript plugins use CommonJS; TypeScript-only imports/exports erase at runtime.
 {
   const stripJsCommentsAndStrings = (src) => {
     let out = "";
@@ -603,8 +603,8 @@ for (const m of allTracked.filter((f) => /^(apps|crates|features)\/[^/]+\/Cargo\
       .filter((f) => /^plugins\/[^/]+\/plugin\.toml$/.test(f))
       .map((f) => f.split("/")[1]),
   );
-  const esmStmt = /(?:^|[;\n])[ \t]*(export\s+(?:default\b|const\b|let\b|var\b|function\b|async\b|class\b|\{|\*)|import\s+(?:[A-Za-z_$*{]|["']))/;
-  for (const f of allTracked.filter((p) => /^plugins\/[^/]+\/.*\.js$/.test(p))) {
+  const esmStmt = /(?:^|[;\n])[ \t]*(export\s+(?:default\b|const\b|let\b|var\b|function\b|async\b|class\b|\{|\*)|import\s+(?!type\b)(?:[A-Za-z_$*{]|["']))/;
+  for (const f of allTracked.filter((p) => /^plugins\/[^/]+\/.*\.(?:[jt]sx?)$/.test(p) && !p.endsWith(".d.ts"))) {
     const dir = f.split("/")[1];
     if (!pluginDirs.has(dir)) continue;
     const raw = readOptionalText(f);

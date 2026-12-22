@@ -1,0 +1,16 @@
+{
+  "name": "@opencode/plugin-sftp",
+  "private": true,
+  "type": "module",
+  "exports": "./opencode-sftp.ts",
+  "scripts": {
+    "typecheck": "bun check --no-script",
+    "typecheck:tsc": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "workspace:*",
+    "@tsconfig/bun": "catalog:",
+    "@types/bun": "catalog:",
+    "@typescript/native": "catalog:"
+  }
+}

@@ -216,6 +216,12 @@ impl SessionMenuHost for App {
                     .icon(&rune_theme_opencode::icons::SQUARE_ARROW_TOP_RIGHT)
                     .enabled(can_move || can_open_session),
             ));
+            if self.other_windows() {
+                out.push(crate::session_menu::Line::Extra(
+                    opencode_ui::popup::Item::new("window:dock-back", "Move to other window")
+                        .icon(&rune_theme_opencode::icons::SQUARE_ARROW_TOP_RIGHT),
+                ));
+            }
         }
         out
     }
@@ -229,6 +235,11 @@ impl SessionMenuHost for App {
             {
                 self.open_session_in_new_window(&t.server, &t.id, tx);
             }
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if menu_id == "window:dock-back" {
+            self.dock_tab_to_recent_window(uid, tx);
             return true;
         }
         if crate::tabs::snooze::run_menu(self, uid, menu_id, tx) {

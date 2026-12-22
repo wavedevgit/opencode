@@ -18,6 +18,7 @@ use rune::{AppHandle, WindowHandle};
 use crate::App;
 
 pub mod close;
+pub mod detached_file;
 #[cfg(target_arch = "wasm32")]
 mod legacy_web;
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,23 +52,17 @@ pub(crate) use shown::{
     other_windows_all_shown, other_windows_all_shown_scoped, other_windows_use_server, session_shown_servers,
 };
 
-/// Persistent frame key and window id for the singleton popped-out Settings window
-/// (`packages/desktop/src/main/windows/index.ts`, `opencode#67759`).
+/// Persistent frame key and window id for the singleton popped-out Settings window (`opencode#67759`).
 #[cfg(not(target_arch = "wasm32"))]
 pub const SETTINGS_WINDOW_ID: &str = "settings";
 
-/// What kind of top-level window this `App` runs in (`WindowKind`, `opencode#67759`).
+/// What kind of top-level window this `App` runs in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Kind {
-    #[default]
-    Main,
-    Settings,
-}
+pub enum Kind { #[default] Main, Settings, File }
 #[cfg(not(target_arch = "wasm32"))]
 pub use open::{launch, open_rest, opened};
 #[cfg(not(target_arch = "wasm32"))]
 pub use reopen::reopen;
-
 #[cfg(not(target_arch = "wasm32"))]
 use placement::PlacementSave;
 
@@ -79,9 +74,10 @@ pub struct Window {
     pub id: String,
     /// Main app window or dedicated popped-out Settings window (`opencode#67759`).
     pub kind: Kind,
-    /// Initial `(page, server)` handed to a freshly opened Settings window.
     #[cfg(not(target_arch = "wasm32"))]
     pub settings_target: Option<(crate::settings::pages::Page, opencode_kit::servers::ServerKey)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub file_target: Option<detached_file::FileWindowTarget>,
     /// The one window of a profile that never saved a window list: Desktop's tabs come into it
     /// (`crate::seed`).
     pub fresh: bool,
@@ -139,9 +135,11 @@ impl Window {
     }
 
     /// Whether this window is the dedicated popped-out Settings window.
-    pub fn is_settings(&self) -> bool {
-        self.kind == Kind::Settings
-    }
+    pub fn is_settings(&self) -> bool { self.kind == Kind::Settings }
+    /// Whether this window is a dedicated popped-out file viewer window.
+    pub fn is_file(&self) -> bool { self.kind == Kind::File }
+    /// Whether this window is a non-main auxiliary window (Settings or detached File).
+    pub fn is_aux(&self) -> bool { matches!(self.kind, Kind::Settings | Kind::File) }
 
     /// A window that keeps nothing: headless runs and tests.
     pub fn unsaved() -> Window {

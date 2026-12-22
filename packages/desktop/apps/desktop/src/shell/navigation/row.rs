@@ -550,6 +550,9 @@ fn render_session_row(
                 if draggable && super::pin_drag::take_press(s, &uid_press) {
                     return;
                 }
+                if !draggable && super::row_drag::take_press(s, &uid_press) {
+                    return;
+                }
                 if crate::view::sidebar::selection::handle_press(s, &sel_press, tx) {
                     return;
                 }
@@ -572,7 +575,16 @@ fn render_session_row(
             .children(heard.map(|tab| crate::view::sidebar::pins::speaker_mark(p, tab)))
             .children(sr.subagents.map(|view| subagent_toggle(p, sr, view)))
             .children(inline);
-        let row_el = if draggable { pinned_drag(row_el, sr.uid(), drag_offset, drag_lifted) } else { row_el };
+        let row_el = if draggable {
+            pinned_drag(row_el, sr.uid(), info.server.clone(), info.id.to_string(), drag_offset, drag_lifted)
+        } else {
+            let drag_uid = sr.uid().to_owned();
+            let drag_srv = info.server.clone();
+            let drag_id = info.id.clone();
+            row_el.on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+                super::row_drag::on_drag(s, &drag_uid, &drag_srv, &drag_id, super::row_drag::TearAxis::Horizontal, d, tx);
+            })
+        };
         if muted || has_draft {
             let tab_status = match sr.status {
                 Status::Working => Some(rune_kit::shell::TabItemStatus::Busy),
@@ -616,14 +628,23 @@ fn render_session_row(
 
 /// A pinned row reorders by dragging (`pin_drag.rs`): it reports where it lays out, follows the
 /// pointer above its neighbours while lifted, and steps aside as another passes it.
-fn pinned_drag(row_el: El, uid: &str, offset: f32, lifted: bool) -> El {
+fn pinned_drag(
+    row_el: El,
+    uid: &str,
+    server: opencode_kit::servers::ServerKey,
+    id: String,
+    offset: f32,
+    lifted: bool,
+) -> El {
     let (rect_uid, drag_uid) = (uid.to_owned(), uid.to_owned());
     let row_el = row_el
         .on_layout_tx(move |s: &mut App, rect: [f32; 4], tx: &mut Tx| {
             tx.live_only();
             super::pin_drag::note_rect(s, &rect_uid, rect);
         })
-        .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| super::pin_drag::on_drag(s, &drag_uid, d, tx))
+        .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+            super::pin_drag::on_drag(s, &drag_uid, &server, &id, d, tx);
+        })
         .offset(0.0, offset);
     if lifted {
         row_el.raise().offset_motion(rune::Anim::INSTANT)

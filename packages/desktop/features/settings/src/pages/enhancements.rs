@@ -222,6 +222,12 @@ const ENHANCED_PLUGINS: &[EnhancedPluginEntry] = &[
         ids: &["sftp", "opencode-sftp"],
         files: &["opencode-sftp.js", "opencode-sftp.ts", "opencode-sftp"],
     },
+    EnhancedPluginEntry {
+        name: "External Coding Agents",
+        description: "Connect Claude Code, Antigravity, Cursor CLI, AWS Kiro CLI, and JetBrains Junie subscriptions.",
+        ids: &["acp-harnesses", "opencode-acp-harnesses"],
+        files: &["opencode-acp-harnesses.js", "opencode-acp-harnesses.ts", "opencode-acp-harnesses"],
+    },
 ];
 
 struct InstalledPluginRow {
@@ -529,8 +535,11 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         );
     }
 
+    let acp_state = s.acp_harnesses_state(&active.key);
+
     body = body
         .child(server_plugins_card::<H>(active, p))
+        .child(super::acp_harnesses::card_for::<H>(active, p, &acp_state))
         .child(ponytail_card_for::<H>(active, p))
         .children(plugin_sections);
 

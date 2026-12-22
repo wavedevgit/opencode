@@ -98,14 +98,27 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
     if !cfg!(any(target_os = "macos", target_arch = "wasm32")) {
         bar = bar.leading(crate::app_menu::button(s, p).motion(GLIDE));
     }
+    let custom_controls = super::window_controls::shown(cx);
+    let win_controls = custom_controls.then(|| super::window_controls::buttons(p, cx.is_maximized()));
     // A narrow window's row holds one trigger for the tabs' drawer, `px-2` (`titlebar.tsx:755`),
     // and the titlebar items' row 6 after it (`gap-1.5`).
     if chrome.narrow {
         let items = crate::plugin_host::titlebar_items(s, p);
-        let trigger = narrow_tabs_trigger(s, p);
-        let mut built = bar.trailing_padding(if items.is_some() { 8.0 } else { 8.0 + 6.0 }).tabs(trigger);
+        let trigger = narrow_tabs_trigger(s, p)
+            .on_drag(|s: &mut App, d: &mut rune::Drag, tx: &mut Tx| s.narrow_tab_drag(d, tx));
+        let trail_pad = if custom_controls {
+            8.0
+        } else if items.is_some() {
+            8.0
+        } else {
+            8.0 + 6.0
+        };
+        let mut built = bar.trailing_padding(trail_pad).tabs(trigger);
         if let Some(items) = items {
             built = built.trailing(items);
+        }
+        if let Some(controls) = win_controls {
+            built = built.trailing(controls);
         }
         // Along the foot, its controls sit in the row's top 36, 8 clear of the window's edge.
         if chrome.bottom {
@@ -130,7 +143,21 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
         } else {
             toggle_button(s, p, false, false)
         };
-        return Some(bar.leading(toggle).build(&crate::palette::kit(p)));
+        let mut built = bar.leading(toggle);
+        if !open && !s.tabs.is_empty() {
+            let (visible_indices, sections) = crate::shell::navigation::tabs::horizontal_strip_indices(s, p);
+            let fits = full_strip_w(visible_indices.len()) + sections.breaks.len() as f32 * 7.0;
+            let viewport = cx.layout_with(STRIP, move |r| {
+                let w = r[2];
+                (w.is_finite() && w >= 0.0 && w < fits).then(|| if w >= STRIP_BUCKET_PT { (w / STRIP_BUCKET_PT).floor() * STRIP_BUCKET_PT } else { 0.0 })
+            }).flatten();
+            let strip = super::tab_strip::tab_strip_filtered(s, p, STRIP, TabOrientation::Horizontal, viewport, None, &visible_indices, sections);
+            built = built.tabs(strip);
+        }
+        if let Some(controls) = win_controls {
+            built = built.trailing_padding(8.0).trailing(controls);
+        }
+        return Some(built.build(&crate::palette::kit(p)));
     }
     // `-me-0.5`: the first tab's avatar 10 from Search, past the row's gap and the tab's own inset (#63108).
     let nav = row().key("titlebar-nav").gap(2.0).mr(-2.0).center_y()
@@ -154,10 +181,13 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
     };
     if let Some(items) = crate::plugin_host::titlebar_items(s, p) {
         let items = match ui_direction() {
-            rune::Direction::Rtl => items.ml(12.0),
-            _ => items.mr(12.0),
+            rune::Direction::Rtl => items.ml(if custom_controls { 6.0 } else { 12.0 }),
+            _ => items.mr(if custom_controls { 6.0 } else { 12.0 }),
         };
         bar = bar.trailing(items);
+    }
+    if let Some(controls) = win_controls {
+        bar = bar.trailing_padding(8.0).trailing(controls);
     }
     Some(bar.tabs(strip).build(&crate::palette::kit(p)))
 }

@@ -11,7 +11,7 @@ import plugin, {
   refinePlanPrice,
   scanOtherHarnessSessions,
   shortId,
-} from "./opencode-usage.js"
+} from "./opencode-usage.ts"
 
 function makeJsonResponse(body, status = 200) {
   return {

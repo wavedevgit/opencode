@@ -217,9 +217,21 @@ pub(crate) fn poll(s: &mut App) -> bool {
     true
 }
 
-/// A pinned row's `on_drag`.
-pub(crate) fn on_drag(s: &mut App, uid: &str, d: &mut Drag, tx: &mut Tx) {
+/// A pinned row's `on_drag`: vertical drag reorders within the Pinned section; pulling
+/// horizontally past the tear threshold pops the session out into a new standalone window.
+pub(crate) fn on_drag(s: &mut App, uid: &str, server: &ServerKey, id: &str, d: &mut Drag, tx: &mut Tx) {
     if tx.button() != rune::PointerButton::Primary {
+        return;
+    }
+    if d.phase == Phase::Move
+        && !matches!(s.kernel.slots.untracked(&PIN_DRAG), PinDrag::Idle | PinDrag::Dropped { .. })
+        && super::row_drag::crossed_tear(d, super::row_drag::TearAxis::Horizontal)
+        && s.can_open_session_in_new_window()
+    {
+        *s.kernel.slots.get_mut(&PIN_DRAG) = PinDrag::Dropped { uid: uid.to_owned() };
+        s.open_session_in_new_window(server, id, tx);
+        tx.instant();
+        tx.wake_after(std::time::Duration::ZERO);
         return;
     }
     let effect = match d.phase {

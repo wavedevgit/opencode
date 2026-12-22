@@ -169,18 +169,38 @@ pub(super) fn list_row(
         let labels = match field {
             Some(field) => row().key("labels").grow(1.0).shrink().min_w(0.0).gap(ROW_GAP).center_y().child(field).children(parts.project),
             None => {
-                r = r.pointer_buttons([rune::PointerButton::Middle]).on_press(move |s: &mut App, tx: &mut Tx| {
-                    if s.session(&id).is_none()
-                        && let Some(ses) = s.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.session(&id).cloned()
-                    {
-                        s.sessions.push(ses);
-                    }
-                    if opens_in_background(tx) {
-                        return s.open_in_background(&id);
-                    }
-                    s.clear_home_search(false, tx);
-                    s.open(&id, tx);
-                });
+                let drag_uid = format!("home:{}:{}", meta.server.as_str(), id);
+                let press_uid = drag_uid.clone();
+                let drag_srv = meta.server.clone();
+                let drag_id = id.clone();
+                r = r
+                    .pointer_buttons([rune::PointerButton::Middle])
+                    .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+                        crate::shell::navigation::row_drag::on_drag(
+                            s,
+                            &drag_uid,
+                            &drag_srv,
+                            &drag_id,
+                            crate::shell::navigation::row_drag::TearAxis::Horizontal,
+                            d,
+                            tx,
+                        );
+                    })
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        if crate::shell::navigation::row_drag::take_press(s, &press_uid) {
+                            return;
+                        }
+                        if s.session(&id).is_none()
+                            && let Some(ses) = s.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.session(&id).cloned()
+                        {
+                            s.sessions.push(ses);
+                        }
+                        if opens_in_background(tx) {
+                            return s.open_in_background(&id);
+                        }
+                        s.clear_home_search(false, tx);
+                        s.open(&id, tx);
+                    });
                 parts.labels
             }
         };

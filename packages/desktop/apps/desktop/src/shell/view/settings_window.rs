@@ -3,7 +3,7 @@
 //! and Windows / Rune-framed Linux (44 pt, start-aligned label), above the raised Settings surface.
 
 use opencode_i18n::t;
-use rune::{Cx, El, TextStyle, col, row, text};
+use rune::{Cx, El, TextStyle, col, row, spacer, text};
 
 use crate::App;
 use crate::palette::{Elevate as _, pal};
@@ -43,17 +43,21 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 .child(label)
         } else {
             let h = titlebar_height(zoom) / zoom;
+            let custom_controls = super::window_controls::shown(cx);
+            let controls = custom_controls.then(|| super::window_controls::buttons(p, cx.is_maximized()));
             row()
                 .key("settings-window-titlebar")
                 .role("banner")
                 .w_full()
                 .h(h)
                 .pl(14.0)
-                .pr(chrome().caption_w)
+                .pr(if custom_controls { 8.0 } else { chrome().caption_w })
                 .center_y()
                 .fill(p.bg_deep)
                 .window_drag()
                 .child(label)
+                .child(spacer())
+                .children(controls)
         }
     });
     let bar_h = if !custom_titlebar {

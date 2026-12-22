@@ -123,6 +123,10 @@ impl PanelsHost for App {
         let crate::Route::Session { server, id } = (*self.route).clone() else {
             return;
         };
+        if crate::windows::detached_file::pop_out_file_tab(self, server.clone(), &id, key) {
+            self.close_side_tab(key, tx);
+            return;
+        }
         self.open_side_tab(key, None, false, true, tx);
         self.open_session_window_keep_open(&server, &id);
     }

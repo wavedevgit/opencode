@@ -240,11 +240,11 @@ module.exports = plugin.defineWindow((ctx) => {
 
   Write-Utf8Lf -Path (Join-Path $target 'plugin.toml') -Content (Expand-Template $pluginToml $tokens)
   Write-Utf8Lf -Path (Join-Path $localesDir 'en.json') -Content (Expand-Template $enJson $tokens)
-  Write-Utf8Lf -Path (Join-Path $target 'init.js') -Content (Expand-Template $initJs $tokens)
+  Write-Utf8Lf -Path (Join-Path $target 'init.ts') -Content (Expand-Template $initJs $tokens)
 
   Write-Host "Created Lane A Psychoscript JS plugin:"
   Write-Host "  plugins/$Id/plugin.toml"
-  Write-Host "  plugins/$Id/init.js"
+  Write-Host "  plugins/$Id/init.ts"
   Write-Host "  plugins/$Id/locales/en.json"
   Write-Host ""
   Write-Host "Next step (0 ms Rust rebuild; hot reloads on save):"

@@ -23,24 +23,36 @@ pub(crate) use view::bar;
 
 const RPC_ID: &str = "auto-resume";
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE_SEED_COOLDOWN_MS: i64 = 120_000;
-const NEAR_LIMIT_PERCENT: f32 = 95.0;
+const USAGE_POLL_INTERVAL_MS: i64 = 5 * 60 * 1_000;
+const LOW_REMAINING_PERCENT: f32 = 10.0;
+const LOW_USED_THRESHOLD: f32 = 100.0 - LOW_REMAINING_PERCENT;
 const MAX_CACHED_SESSIONS: usize = 64;
 const POST_RESET_RESYNC_MS: i64 = 12_000;
 
 #[cfg(not(target_arch = "wasm32"))]
-const EMBEDDED_PLUGIN_JS: &str =
-    include_str!("../../../../../../../plugins/auto-resume/opencode-auto-resume.js");
+const EMBEDDED_PLUGIN_SOURCE: &str =
+    include_str!("../../../../../../../plugins/auto-resume/opencode-auto-resume.ts");
 
 pub(crate) static AUTO_RESUME: Slot<AutoResumeSlot> = Slot::new();
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct LimitInfo {
-    pub reset_at_ms: i64,
+    pub reset_at_ms: Option<i64>,
     pub percent: f32,
     pub limited: bool,
     pub window_label: String,
     pub provider: String,
+    pub stopped_for_limit: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LowUsageWarning {
+    pub dismiss_key: String,
+    pub provider: String,
+    pub same_provider: bool,
+    pub window_label: String,
+    pub remaining_percent: f32,
+    pub reset_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,8 +143,9 @@ fn step(state: &mut SessionState, event: Event) {
 pub struct AutoResumeSlot {
     sessions: HashMap<String, SessionState>,
     synced: Option<(ServerKey, String)>,
-    usage_seeded: HashMap<ServerKey, i64>,
-    fallback_reset: HashMap<String, (ServerKey, i64, Option<String>)>,
+    usage_polled: HashMap<ServerKey, i64>,
+    fallback_reset: HashMap<String, (ServerKey, Option<i64>, Option<String>)>,
+    dismissed_warnings: std::collections::HashSet<String>,
 }
 
 impl AutoResumeSlot {
@@ -181,7 +194,10 @@ pub(super) fn model_for(s: &App, session_id: &str) -> Option<ModelRef> {
 
 fn provider_family(raw: &str) -> &str {
     let lower = raw.trim();
-    if lower.eq_ignore_ascii_case("anthropic") || lower.eq_ignore_ascii_case("claude") {
+    if lower.eq_ignore_ascii_case("anthropic")
+        || lower.eq_ignore_ascii_case("claude")
+        || lower.eq_ignore_ascii_case("claude-code")
+    {
         return "anthropic";
     }
     if lower.eq_ignore_ascii_case("openai")
@@ -190,13 +206,20 @@ fn provider_family(raw: &str) -> &str {
     {
         return "openai";
     }
-    if lower.eq_ignore_ascii_case("google") || lower.eq_ignore_ascii_case("gemini") {
+    if lower.eq_ignore_ascii_case("google")
+        || lower.eq_ignore_ascii_case("gemini")
+        || lower.eq_ignore_ascii_case("agy")
+        || lower.eq_ignore_ascii_case("antigravity")
+    {
         return "google";
     }
     if lower.eq_ignore_ascii_case("github-copilot") || lower.eq_ignore_ascii_case("copilot") {
         return "github-copilot";
     }
-    if lower.eq_ignore_ascii_case("opencode") || lower.eq_ignore_ascii_case("go") {
+    if lower.eq_ignore_ascii_case("opencode")
+        || lower.eq_ignore_ascii_case("opencode-go")
+        || lower.eq_ignore_ascii_case("go")
+    {
         return "opencode";
     }
     lower
@@ -211,11 +234,23 @@ fn providers_match(session_provider: &str, account_provider: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-fn pick_best_window<'a>(windows: &'a [UsageWindow], now_ms: i64) -> Option<&'a UsageWindow> {
+fn is_hourly_or_weekly_window(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    lower.contains("hour")
+        || lower.contains("5h")
+        || lower.contains("5-h")
+        || lower.contains("week")
+        || lower.contains("7d")
+        || lower.contains("7-d")
+        || lower.contains("session")
+        || lower.contains("rolling")
+}
+
+fn pick_exhausted_window<'a>(windows: &'a [UsageWindow], now_ms: i64) -> Option<&'a UsageWindow> {
     windows
         .iter()
-        .filter(|w| !w.unlimited && (w.limited || w.percent >= NEAR_LIMIT_PERCENT))
-        .filter(|w| w.resets_at_ms.is_some_and(|ts| ts > now_ms))
+        .filter(|w| !w.unlimited && (w.limited || w.percent >= 100.0))
+        .filter(|w| w.resets_at_ms.is_none_or(|ts| ts > now_ms))
         .max_by(|a, b| {
             a.limited
                 .cmp(&b.limited)
@@ -224,46 +259,151 @@ fn pick_best_window<'a>(windows: &'a [UsageWindow], now_ms: i64) -> Option<&'a U
         })
 }
 
+fn pick_low_window<'a>(windows: &'a [UsageWindow], now_ms: i64) -> Option<&'a UsageWindow> {
+    windows
+        .iter()
+        .filter(|w| !w.unlimited && !w.limited && w.percent >= LOW_USED_THRESHOLD && w.percent < 100.0)
+        .filter(|w| w.resets_at_ms.is_none_or(|ts| ts > now_ms))
+        .max_by(|a, b| {
+            is_hourly_or_weekly_window(&a.label)
+                .cmp(&is_hourly_or_weekly_window(&b.label))
+                .then_with(|| a.percent.total_cmp(&b.percent))
+                .then_with(|| b.resets_at_ms.cmp(&a.resets_at_ms))
+        })
+}
+
+fn best_provider_reset_ms(s: &App, server: &ServerKey, provider: &str, now_ms: i64) -> Option<i64> {
+    let snap = crate::dialogs::usage::snapshot(s, server);
+    snap.accounts
+        .values()
+        .filter(|e| providers_match(provider, &e.usage.provider))
+        .flat_map(|e| e.usage.windows.iter())
+        .filter(|w| !w.unlimited && w.resets_at_ms.is_some_and(|ts| ts > now_ms))
+        .max_by(|a, b| {
+            a.limited
+                .cmp(&b.limited)
+                .then_with(|| a.percent.total_cmp(&b.percent))
+        })
+        .and_then(|w| w.resets_at_ms)
+}
+
+/// Returns an active limit-reached state when the agent stopped for a usage limit reached
+/// (or the active session's provider window is exhausted at 100% / limited).
 pub(super) fn active_limit_window(s: &App, server: &ServerKey, session_id: &str) -> Option<LimitInfo> {
     let now_ms = crate::dialogs::usage::now_ms().max(s.now_minute_ms());
     let model = model_for(s, session_id);
     let snap = crate::dialogs::usage::snapshot(s, server);
+
+    if let Some((srv, fallback_reset_ms, provider)) =
+        s.kernel.slots.get(&AUTO_RESUME).fallback_reset.get(session_id)
+        && same_peer_key(srv, server)
+        && fallback_reset_ms.is_none_or(|ts| ts > now_ms)
+    {
+        let prov = provider
+            .clone()
+            .filter(|p| !p.is_empty())
+            .or_else(|| model.as_ref().map(|m| m.provider.clone()))
+            .unwrap_or_default();
+        let reset_at_ms = (*fallback_reset_ms)
+            .filter(|ts| *ts > now_ms)
+            .or_else(|| (!prov.is_empty()).then(|| best_provider_reset_ms(s, server, &prov, now_ms)).flatten());
+        return Some(LimitInfo {
+            reset_at_ms,
+            percent: 100.0,
+            limited: true,
+            window_label: "Usage limit".to_owned(),
+            provider: prov,
+            stopped_for_limit: true,
+        });
+    }
 
     if let Some(ref m) = model {
         for entry in snap.accounts.values() {
             if !providers_match(&m.provider, &entry.usage.provider) {
                 continue;
             }
-            if let Some(win) = pick_best_window(&entry.usage.windows, now_ms)
-                && let Some(reset_at_ms) = win.resets_at_ms
-            {
+            if let Some(win) = pick_exhausted_window(&entry.usage.windows, now_ms) {
                 return Some(LimitInfo {
-                    reset_at_ms,
+                    reset_at_ms: win.resets_at_ms,
                     percent: win.percent,
                     limited: win.limited,
                     window_label: win.label.clone(),
                     provider: entry.usage.provider.clone(),
+                    stopped_for_limit: false,
                 });
             }
         }
     }
 
-    if let Some((srv, reset_at_ms, provider)) = s.kernel.slots.get(&AUTO_RESUME).fallback_reset.get(session_id)
-        && same_peer_key(srv, server)
-        && *reset_at_ms > now_ms
-    {
-        return Some(LimitInfo {
-            reset_at_ms: *reset_at_ms,
-            percent: 100.0,
-            limited: true,
-            window_label: "Rate limit".to_owned(),
-            provider: provider.clone().unwrap_or_else(|| {
-                model.map(|m| m.provider).unwrap_or_default()
-            }),
-        });
-    }
-
     None
+}
+
+/// Returns a low-usage warning when any 5-hour/hourly/weekly (or active) usage window
+/// drops to <= 10% remaining (i.e. >= 90% used), unless dismissed for this reset window.
+pub(super) fn active_low_usage_warning(
+    s: &App,
+    server: &ServerKey,
+    session_id: &str,
+) -> Option<LowUsageWarning> {
+    let now_ms = crate::dialogs::usage::now_ms().max(s.now_minute_ms());
+    let model = model_for(s, session_id);
+    let snap = crate::dialogs::usage::snapshot(s, server);
+    let dismissed = &s.kernel.slots.get(&AUTO_RESUME).dismissed_warnings;
+
+    let mut best: Option<LowUsageWarning> = None;
+    for entry in snap.accounts.values() {
+        let same_provider = model
+            .as_ref()
+            .is_some_and(|m| providers_match(&m.provider, &entry.usage.provider));
+        let Some(win) = pick_low_window(&entry.usage.windows, now_ms) else {
+            continue;
+        };
+        if !same_provider && !is_hourly_or_weekly_window(&win.label) {
+            continue;
+        }
+        let reset_key = win.resets_at_ms.map(|ts| ts / 60_000).unwrap_or(0);
+        let dismiss_key = format!(
+            "{}::{}::{}::{}",
+            server.as_str(),
+            entry.usage.provider.to_ascii_lowercase(),
+            win.label.to_ascii_lowercase(),
+            reset_key
+        );
+        if dismissed.contains(&dismiss_key) {
+            continue;
+        }
+        let remaining_percent = (100.0 - win.percent).clamp(0.0, 100.0);
+        let cand = LowUsageWarning {
+            dismiss_key,
+            provider: entry.usage.provider.clone(),
+            same_provider,
+            window_label: win.label.clone(),
+            remaining_percent,
+            reset_at_ms: win.resets_at_ms,
+        };
+        let replace = match &best {
+            None => true,
+            Some(cur) => {
+                (cand.same_provider, is_hourly_or_weekly_window(&cand.window_label))
+                    > (cur.same_provider, is_hourly_or_weekly_window(&cur.window_label))
+                    || (cand.same_provider == cur.same_provider
+                        && cand.remaining_percent < cur.remaining_percent)
+            }
+        };
+        if replace {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+pub(super) fn dismiss_warning(s: &mut App, key: String, tx: &mut Tx) {
+    let slot = s.kernel.slots.get_mut(&AUTO_RESUME);
+    if slot.dismissed_warnings.len() >= 128 {
+        slot.dismissed_warnings.clear();
+    }
+    slot.dismissed_warnings.insert(key);
+    tx.instant();
 }
 
 pub(crate) fn shown_for(s: &App, server: &ServerKey, session_id: &str) -> bool {
@@ -275,7 +415,9 @@ pub(crate) fn shown_for(s: &App, server: &ServerKey, session_id: &str) -> bool {
         | SessionState::Error { server: st, .. } => same_peer_key(st, server),
         SessionState::Idle | SessionState::Syncing { .. } => false,
     };
-    state_visible || active_limit_window(s, server, session_id).is_some()
+    state_visible
+        || active_limit_window(s, server, session_id).is_some()
+        || active_low_usage_warning(s, server, session_id).is_some()
 }
 
 pub(crate) fn dock_stamp(s: &App) -> Option<(u64, u64, i64)> {
@@ -347,9 +489,8 @@ fn ensure_global_plugin_installed() -> Result<std::path::PathBuf, String> {
     let plugins_dir = config_dir.join("plugins");
     std::fs::create_dir_all(&plugins_dir)
         .map_err(|e| format!("Could not create plugins directory: {e}"))?;
-    let dest = plugins_dir.join("opencode-auto-resume.js");
-    std::fs::write(&dest, EMBEDDED_PLUGIN_JS)
-        .map_err(|e| format!("Could not write auto-resume plugin: {e}"))?;
+    let dest = plugins_dir.join("opencode-auto-resume.ts");
+    opencode_kit::plugin_install::write(&dest, EMBEDDED_PLUGIN_SOURCE)?;
     Ok(dest)
 }
 
@@ -539,9 +680,31 @@ pub(crate) fn on_send(s: &mut App) {
         return;
     };
     let id = id.clone();
-    if matches!(s.kernel.slots.untracked(&AUTO_RESUME).state(&id), SessionState::Armed { .. }) {
-        s.kernel.slots.get_mut(&AUTO_RESUME).apply(&id, Event::ManualSend);
+    let slot = s.kernel.slots.get_mut(&AUTO_RESUME);
+    slot.fallback_reset.remove(&id);
+    if matches!(slot.state(&id), SessionState::Armed { .. }) {
+        slot.apply(&id, Event::ManualSend);
     }
+}
+
+fn is_usage_limit_error(status: Option<u64>, ty: &str, message: &str) -> bool {
+    if status == Some(429) {
+        return true;
+    }
+    let ty_l = ty.to_ascii_lowercase();
+    let msg_l = message.to_ascii_lowercase();
+    ty_l.contains("limit")
+        || ty_l.contains("rate")
+        || ty_l.contains("quota")
+        || msg_l.contains("usage limit")
+        || msg_l.contains("rate limit")
+        || msg_l.contains("limit reached")
+        || msg_l.contains("quota exceeded")
+        || msg_l.contains("quota exhausted")
+        || msg_l.contains("5-hour")
+        || msg_l.contains("weekly limit")
+        || msg_l.contains("too many requests")
+        || msg_l.contains("429")
 }
 
 pub(crate) fn on_step_failed(s: &mut App, session_id: &str, data: &Value) {
@@ -550,12 +713,9 @@ pub(crate) fn on_step_failed(s: &mut App, session_id: &str, data: &Value) {
     }
     let err = &data["error"];
     let ty = err["type"].as_str().unwrap_or("");
+    let message = err["message"].as_str().unwrap_or("");
     let status = err["status"].as_u64().or_else(|| err["statusCode"].as_u64());
-    let is_limit = status == Some(429)
-        || ty.contains("limit")
-        || ty.contains("rate")
-        || ty.contains("quota");
-    if !is_limit {
+    if !is_usage_limit_error(status, ty, message) {
         return;
     }
     let server = s.checkout.active_untracked().clone();
@@ -563,14 +723,15 @@ pub(crate) fn on_step_failed(s: &mut App, session_id: &str, data: &Value) {
     let retry_after_ms = err["retryAfterMs"]
         .as_i64()
         .or_else(|| err["retry_after_ms"].as_i64());
-    if let Some(reset_at_ms) = crate::free_limit::limit_reset_at(created_ms, retry_after_ms) {
-        let provider = model_for(s, session_id).map(|m| m.provider);
-        s.kernel
-            .slots
-            .get_mut(&AUTO_RESUME)
-            .fallback_reset
-            .insert(session_id.to_owned(), (server.clone(), reset_at_ms, provider));
-    }
+    let provider = model_for(s, session_id).map(|m| m.provider);
+    let now_ms = crate::dialogs::usage::now_ms().max(s.now_minute_ms());
+    let reset_at_ms = crate::free_limit::limit_reset_at(created_ms, retry_after_ms)
+        .or_else(|| provider.as_deref().and_then(|p| best_provider_reset_ms(s, &server, p, now_ms)));
+    s.kernel
+        .slots
+        .get_mut(&AUTO_RESUME)
+        .fallback_reset
+        .insert(session_id.to_owned(), (server.clone(), reset_at_ms, provider));
     crate::dialogs::usage::refresh(s, &server);
 }
 
@@ -612,22 +773,23 @@ fn poll(s: &mut App, _dt: f64, _tx: &mut Tx) -> bool {
         sync_status(s, server.clone(), session_id.clone());
     }
 
-    // 3. Seed the existing usage meter once per server (with cooldown) so limits appear automatically.
+    // 3. Poll the usage meter every 5 minutes (and immediately on first session load) so
+    // low-quota warnings (<= 10% left on 5-hour/hourly/weekly windows) and limit resets stay fresh.
     let snap = crate::dialogs::usage::snapshot(s, &server);
-    if snap.accounts.is_empty() && !snap.loading {
-        let last_seed = s
+    if !snap.loading {
+        let last_poll = s
             .kernel
             .slots
             .untracked(&AUTO_RESUME)
-            .usage_seeded
+            .usage_polled
             .get(&server)
             .copied()
             .unwrap_or(0);
-        if now_ms.saturating_sub(last_seed) >= USAGE_SEED_COOLDOWN_MS {
+        if last_poll == 0 || now_ms.saturating_sub(last_poll) >= USAGE_POLL_INTERVAL_MS {
             s.kernel
                 .slots
                 .get_mut(&AUTO_RESUME)
-                .usage_seeded
+                .usage_polled
                 .insert(server.clone(), now_ms);
             crate::dialogs::usage::refresh(s, &server);
         }

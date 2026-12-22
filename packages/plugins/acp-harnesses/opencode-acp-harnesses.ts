@@ -1,0 +1,3176 @@
+// OpenCode External ACP Harnesses Plugin (v2)
+// Zero external dependencies; bridges unmodified external ACP CLI harnesses
+// (Claude Code, Antigravity (AGY), Cursor CLI, AWS Kiro CLI, JetBrains Junie)
+// over stdio JSON-RPC 2.0 with warm process pooling, 16ms coalesced delta streaming,
+// 32KB stdout ring buffer, deferred diffs, and an ephemeral loopback MCP tool proxy.
+
+import crypto from "node:crypto"
+import { spawn } from "node:child_process"
+import fs from "node:fs"
+import http from "node:http"
+import os from "node:os"
+import path from "node:path"
+import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process"
+import type { IncomingMessage, Server } from "node:http"
+import type { Model, Plugin } from "@opencode/plugin"
+import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3StreamPart, LanguageModelV3StreamResult, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
+
+type ToolPolicy = { desktopAttached?: boolean; browserMode?: string; optInTools?: string[] }
+type ToolDefinition = { name: string; description?: string; inputSchema?: Record<string, unknown> }
+type InvokeTool = (name: string, args: Record<string, unknown>) => Promise<unknown>
+type HarnessContext = Plugin.Context & { tool: Plugin.Context["tool"] & { invoke?: InvokeTool } }
+type ProxyOptions = ToolPolicy & {
+  token?: string
+  toolCatalog?: ToolDefinition[]
+  invokeTool?: InvokeTool
+  onSessionMove?: (directory: string) => void
+}
+type SessionOp = {
+  op: string
+  text?: unknown
+  externalId?: unknown
+  name?: unknown
+  title?: unknown
+  kind?: unknown
+  input?: unknown
+  delta?: unknown
+  output?: unknown
+  patch?: unknown
+  oldText?: unknown
+  newText?: unknown
+  filePath?: unknown
+  error?: unknown
+  entries?: unknown[]
+  stopReason?: unknown
+}
+type SessionPart = {
+  id: string
+  type: "text" | "reasoning" | "tool" | "patch" | "plan"
+  status?: "streaming" | "running" | "completed" | "error"
+  text?: string
+  externalId?: string
+  tool?: unknown
+  title?: unknown
+  kind?: unknown
+  input?: unknown
+  stdout?: string
+  stdoutTruncated?: boolean
+  output?: unknown
+  error?: unknown
+  diff?: string
+  filePath?: unknown
+  sourceToolPartID?: string
+  entries?: unknown[]
+}
+type SessionEvent = { type: string; sessionID: string; messageID?: string; [key: string]: unknown }
+type TransformerOptions = {
+  sessionID?: string
+  messageID?: string
+  coalesceMs?: number
+  coldFlushMs?: number
+  onEvent?: (event: SessionEvent) => void
+  onColdFlush?: (parts: SessionPart[]) => void
+}
+type Spawn = (command: string, args: string[], options: SpawnOptionsWithoutStdio & { stdio: ["pipe", "pipe", "pipe"] }) => ChildProcessWithoutNullStreams
+type ProcessOptions = {
+  harnessId: string
+  workspaceDir: string
+  command: string
+  args?: string[]
+  env?: NodeJS.ProcessEnv
+  spawnImpl?: Spawn
+  rpcTimeoutMs?: number
+}
+type ModelSpec = { id: string; name: string; context?: number }
+type LaunchSpec = { command: string; args: string[] }
+type HarnessSpec = LaunchSpec & { id: string; name: string; subscription: string; fallbacks?: LaunchSpec[]; models?: ModelSpec[] }
+type HarnessOptions = {
+  spawnImpl?: Spawn
+  resolveBin?: typeof resolveExecutableOnPath
+  idleTimeoutMs?: number
+  rpcTimeoutMs?: number
+  commandOverride?: LaunchSpec
+  harnessOptions?: Record<string, HarnessOptions>
+}
+type HarnessConfig = { enabled: Record<string, boolean>; browserMode: "core" | "all"; optInTools: string[] }
+type ControllerOptions = HarnessOptions & {
+  configPath?: string
+  defaultWorkspaceDir?: string
+  env?: NodeJS.ProcessEnv
+  harnesses?: BaseAcpHarness[]
+  invokeTool?: InvokeTool
+  coalesceMs?: number
+  onEvent?: (event: SessionEvent) => void
+}
+type RunState = {
+  runId: string
+  sessionID: string
+  harnessId: string
+  modelId: string
+  workspaceDir: string
+  status: "running" | "completed" | "error"
+  events: SessionEvent[]
+  cursor: number
+  error: string | null
+  conn: AcpProcessConnection
+  proxy: LoopbackMcpProxy
+  transformer: RealtimeSessionTransformer | null
+}
+type TrackedTool = { toolName: string; input: Record<string, unknown>; isBackground: boolean; settled: boolean }
+
+function object(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" ? value as Record<string, unknown> : {}
+}
+
+function array(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : []
+}
+
+function field(value: unknown, ...keys: string[]): unknown {
+  return keys.reduce<unknown>((current, key) => object(current)[key], value)
+}
+
+export const VERSION = "2.0.0"
+export const PROXY_SERVER_PREFIX = "opencode_acp_proxy_"
+export const MAX_STDOUT_RING_BYTES = 32 * 1024
+export const DELTA_COALESCE_MS = 16
+export const COLD_FLUSH_MS = 750
+export const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000
+export const DEFAULT_RPC_TIMEOUT_MS = 60 * 1000
+
+const ANY_OBJECT_SCHEMA = { type: "object", additionalProperties: true } as const
+
+/**
+ * Defense-in-depth denylist: core local coding tools are strictly owned by the external harness
+ * and must NEVER be exposed back through the OpenCode loopback MCP proxy.
+ */
+export const DENY_CORE = new Set([
+  "read",
+  "glob",
+  "grep",
+  "edit",
+  "write",
+  "patch",
+  "shell",
+  "webfetch",
+  "websearch",
+  "execute",
+  "search",
+  "skill",
+  "question",
+])
+
+/** Default always-allowed OpenCode Desktop/session coordination tools. */
+export const DEFAULT_ALLOWED_TOOLS = new Set([
+  "opencode_session_rename",
+  "opencode_session_move",
+  "worktree_create",
+  "worktree_list",
+  "worktree_remove",
+  "subagent",
+])
+
+/** Core browser tool subset when browserMode === "core" (avoids schema bloat). */
+export const CORE_BROWSER_TOOLS = new Set([
+  "browser.tabs.list",
+  "browser.tabs.open",
+  "browser.navigate",
+  "browser.snapshot",
+  "browser.click",
+  "browser.fill",
+  "browser.screenshot",
+])
+
+/** Extended browser tools exposed when browserMode === "all". */
+export const ALL_BROWSER_TOOLS = new Set([
+  ...CORE_BROWSER_TOOLS,
+  "browser.tabs.close",
+  "browser.tabs.select",
+  "browser.evaluate",
+  "browser.hover",
+  "browser.press",
+  "browser.scroll",
+  "browser.wait",
+  "browser.console.messages",
+  "browser.network.requests",
+])
+
+export const EXTERNAL_HARNESS_IDS = ["claude-code", "agy", "cursor", "kiro", "junie"]
+
+export function normalizeBrowserToolName(name: unknown) {
+  return String(name ?? "").replace(/\./g, "__")
+}
+
+export function denormalizeBrowserToolName(name: unknown) {
+  const s = String(name ?? "")
+  if (s.startsWith("browser__")) {
+    return s.replace(/__/g, ".")
+  }
+  return s
+}
+
+export function isExternalHarnessModel(modelRef: unknown): boolean {
+  if (!modelRef) return false
+  if (typeof modelRef === "object") {
+    const model = object(modelRef)
+    if (model["harness-is-external"] === true || model.harnessIsExternal === true) {
+      return true
+    }
+    const providerID = typeof model.providerID === "string" ? model.providerID : ""
+    if (EXTERNAL_HARNESS_IDS.includes(providerID)) return true
+    const id = typeof model.modelID === "string" ? model.modelID : typeof model.id === "string" ? model.id : ""
+    return isExternalHarnessModel(id)
+  }
+  if (typeof modelRef === "string") {
+    const lower = modelRef.trim().toLowerCase()
+    return EXTERNAL_HARNESS_IDS.some((prefix) => lower === prefix || lower.startsWith(`${prefix}/`))
+  }
+  return false
+}
+
+/**
+ * Defense-in-depth tool policy check.
+ * A tool is exposed ONLY if:
+ * 1. It is NOT in DENY_CORE (neither raw nor lowercased).
+ * 2. It does NOT start with the proxy's own prefix (prevents recursion).
+ * 3. It explicitly matches the allowlist (core session/worktree/subagent, allowed browser.* mode, or opt-in config).
+ */
+export function isToolAllowed(rawToolName: unknown, options: ToolPolicy = {}) {
+  const name = typeof rawToolName === "string" ? rawToolName.trim() : ""
+  if (!name) return false
+  const lower = name.toLowerCase()
+  const canonical = denormalizeBrowserToolName(name)
+  const canonicalLower = canonical.toLowerCase()
+
+  if (DENY_CORE.has(lower) || DENY_CORE.has(canonicalLower)) {
+    return false
+  }
+  if (lower.startsWith(PROXY_SERVER_PREFIX) || canonicalLower.startsWith(PROXY_SERVER_PREFIX)) {
+    return false
+  }
+  if (DEFAULT_ALLOWED_TOOLS.has(name) || DEFAULT_ALLOWED_TOOLS.has(canonical)) {
+    return true
+  }
+
+  const desktopAttached = options.desktopAttached !== false
+  const browserMode = options.browserMode === "all" ? "all" : "core"
+  if (desktopAttached && canonical.startsWith("browser.")) {
+    if (browserMode === "all") return true
+    return CORE_BROWSER_TOOLS.has(canonical)
+  }
+
+  const optInTools = Array.isArray(options.optInTools) ? options.optInTools : []
+  for (const pattern of optInTools) {
+    if (typeof pattern !== "string" || !pattern.trim()) continue
+    const trimmed = pattern.trim()
+    if (trimmed === name || trimmed === canonical) return true
+    if (trimmed.endsWith("_*") && name.startsWith(trimmed.slice(0, -1))) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * Fixed-capacity 32KB ring buffer for streaming tool stdout.
+ * Keeps the most recent bytes in O(1) memory and tracks whether earlier output was truncated.
+ */
+export class RingBuffer32K {
+  maxBytes: number
+  chunks: Buffer[]
+  totalBytes: number
+  truncated: boolean
+  constructor(maxBytes = MAX_STDOUT_RING_BYTES) {
+    this.maxBytes = Math.max(1, maxBytes)
+    this.chunks = []
+    this.totalBytes = 0
+    this.truncated = false
+  }
+
+  append(text: unknown) {
+    const str = typeof text === "string" ? text : String(text ?? "")
+    if (!str) return
+    const buf = Buffer.from(str, "utf8")
+    if (buf.length >= this.maxBytes) {
+      this.chunks = [buf.subarray(buf.length - this.maxBytes)]
+      this.totalBytes = this.maxBytes
+      this.truncated = true
+      return
+    }
+    this.chunks.push(buf)
+    this.totalBytes += buf.length
+    while (this.totalBytes > this.maxBytes && this.chunks.length > 0) {
+      const overflow = this.totalBytes - this.maxBytes
+      const head = this.chunks[0]
+      if (head.length <= overflow) {
+        this.chunks.shift()
+        this.totalBytes -= head.length
+      } else {
+        this.chunks[0] = head.subarray(overflow)
+        this.totalBytes -= overflow
+      }
+      this.truncated = true
+    }
+  }
+
+  toString() {
+    if (this.chunks.length === 0) return ""
+    return Buffer.concat(this.chunks, this.totalBytes).toString("utf8")
+  }
+
+  get byteLength() {
+    return this.totalBytes
+  }
+}
+
+/**
+ * Lightweight unified diff generator invoked ONLY when a tool call transitions to `completed`.
+ */
+export function computeUnifiedDiff(filePath: unknown, oldText: unknown, newText: unknown) {
+  const before = typeof oldText === "string" ? oldText : ""
+  const after = typeof newText === "string" ? newText : ""
+  if (before === after) return ""
+  const label = filePath || "file"
+  const oldLines = before.length ? before.split("\n") : []
+  const newLines = after.length ? after.split("\n") : []
+  let prefix = 0
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) {
+    prefix += 1
+  }
+  let suffix = 0
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1
+  }
+  const removed = oldLines.slice(prefix, oldLines.length - suffix)
+  const added = newLines.slice(prefix, newLines.length - suffix)
+  const header = [
+    `--- a/${label}`,
+    `+++ b/${label}`,
+    `@@ -${prefix + 1},${removed.length} +${prefix + 1},${added.length} @@`,
+  ]
+  const body = [...removed.map((l) => `-${l}`), ...added.map((l) => `+${l}`)]
+  return [...header, ...body].join("\n")
+}
+
+/**
+ * RealtimeSessionTransformer:
+ * - Part FSM + externalIdMap
+ * - O(1) in-memory Map of parts
+ * - 16ms coalesced `message.part.delta` events
+ * - 32KB ring buffer for streaming tool stdout
+ * - Deferred unified diff computation on `tool_complete`
+ * - Unified hot + cold `SessionOp[]` reducer with dirty-part write-behind tracking
+ */
+export class RealtimeSessionTransformer {
+  sessionID: string
+  messageID: string
+  coalesceMs: number
+  coldFlushMs: number
+  onEvent: (event: SessionEvent) => void
+  onColdFlush: ((parts: SessionPart[]) => void) | null
+  parts: Map<string, SessionPart>
+  partOrder: string[]
+  externalIdMap: Map<string, string>
+  stdoutRings: Map<string, RingBuffer32K>
+  dirtyParts: Set<string>
+  activeTextPartID: string | null
+  activeReasoningPartID: string | null
+  partCounter: number
+  pendingDeltas: Map<string, { partID: string; field: string; delta: string }>
+  deltaTimer: ReturnType<typeof setTimeout> | null
+  coldTimer: ReturnType<typeof setTimeout> | null
+
+  constructor(options: TransformerOptions = {}) {
+    this.sessionID = options.sessionID || `acp_sess_${crypto.randomBytes(6).toString("hex")}`
+    this.messageID = options.messageID || `acp_msg_${crypto.randomBytes(6).toString("hex")}`
+    this.coalesceMs = typeof options.coalesceMs === "number" ? options.coalesceMs : DELTA_COALESCE_MS
+    this.coldFlushMs = typeof options.coldFlushMs === "number" ? options.coldFlushMs : COLD_FLUSH_MS
+    this.onEvent = typeof options.onEvent === "function" ? options.onEvent : () => {}
+    this.onColdFlush = typeof options.onColdFlush === "function" ? options.onColdFlush : null
+
+    this.parts = new Map()
+    this.partOrder = []
+    this.externalIdMap = new Map()
+    this.stdoutRings = new Map()
+    this.dirtyParts = new Set()
+
+    this.activeTextPartID = null
+    this.activeReasoningPartID = null
+    this.partCounter = 0
+
+    // Pending coalesced deltas keyed by `${partID}::${field}`
+    this.pendingDeltas = new Map()
+    this.deltaTimer = null
+    this.coldTimer = null
+  }
+
+  nextPartID(prefix: string) {
+    this.partCounter += 1
+    return `${this.messageID}_${prefix}_${this.partCounter}`
+  }
+
+  emitEvent(type: string, payload: Record<string, unknown>) {
+    this.onEvent({ type, sessionID: this.sessionID, messageID: this.messageID, ...payload })
+  }
+
+  createPart(part: SessionPart) {
+    this.parts.set(part.id, part)
+    this.partOrder.push(part.id)
+    this.dirtyParts.add(part.id)
+    this.emitEvent("message.part.updated", { part: this.clonePart(part) })
+    this.scheduleColdFlush()
+    return part
+  }
+
+  clonePart(part: SessionPart) {
+    return { ...part }
+  }
+
+  queueDelta(partID: string, field: string, delta: string) {
+    if (!delta) return
+    const key = `${partID}::${field}`
+    const prev = this.pendingDeltas.get(key)
+    if (prev) {
+      prev.delta += delta
+    } else {
+      this.pendingDeltas.set(key, { partID, field, delta })
+    }
+    this.dirtyParts.add(partID)
+    if (this.coalesceMs <= 0) {
+      this.flushDeltas()
+      return
+    }
+    if (!this.deltaTimer) {
+      this.deltaTimer = setTimeout(() => {
+        this.deltaTimer = null
+        this.flushDeltas()
+      }, this.coalesceMs)
+      if (typeof this.deltaTimer.unref === "function") this.deltaTimer.unref()
+    }
+    this.scheduleColdFlush()
+  }
+
+  flushDeltas() {
+    if (this.deltaTimer) {
+      clearTimeout(this.deltaTimer)
+      this.deltaTimer = null
+    }
+    if (this.pendingDeltas.size === 0) return
+    const entries = [...this.pendingDeltas.values()]
+    this.pendingDeltas.clear()
+    for (const item of entries) {
+      this.emitEvent("message.part.delta", {
+        partID: item.partID,
+        field: item.field,
+        delta: item.delta,
+      })
+    }
+  }
+
+  scheduleColdFlush() {
+    if (!this.onColdFlush || this.coldTimer || this.coldFlushMs <= 0) return
+    this.coldTimer = setTimeout(() => {
+      this.coldTimer = null
+      this.flushCold()
+    }, this.coldFlushMs)
+    if (typeof this.coldTimer.unref === "function") this.coldTimer.unref()
+  }
+
+  flushCold() {
+    if (this.coldTimer) {
+      clearTimeout(this.coldTimer)
+      this.coldTimer = null
+    }
+    if (!this.onColdFlush || this.dirtyParts.size === 0) return
+    const dirty: SessionPart[] = []
+    for (const id of this.dirtyParts) {
+      const p = this.parts.get(id)
+      if (p) dirty.push(this.clonePart(p))
+    }
+    this.dirtyParts.clear()
+    if (dirty.length > 0) {
+      this.onColdFlush(dirty)
+    }
+  }
+
+  applyOps(ops: SessionOp[]) {
+    if (!Array.isArray(ops)) return
+    for (const op of ops) {
+      this.applyOp(op)
+    }
+  }
+
+  applyOp(op: SessionOp) {
+    if (!op || typeof op !== "object") return
+    switch (op.op) {
+      case "text_delta": {
+        const text = typeof op.text === "string" ? op.text : ""
+        if (!text) return
+        this.activeReasoningPartID = null
+        let partID = this.activeTextPartID
+        if (!partID) {
+          partID = this.nextPartID("text")
+          this.activeTextPartID = partID
+          this.createPart({
+            id: partID,
+            type: "text",
+            text: "",
+            status: "streaming",
+          })
+        }
+        const part = this.parts.get(partID)!
+        part.text! += text
+        this.queueDelta(partID, "text", text)
+        return
+      }
+
+      case "reasoning_delta": {
+        const text = typeof op.text === "string" ? op.text : ""
+        if (!text) return
+        this.activeTextPartID = null
+        let partID = this.activeReasoningPartID
+        if (!partID) {
+          partID = this.nextPartID("reasoning")
+          this.activeReasoningPartID = partID
+          this.createPart({
+            id: partID,
+            type: "reasoning",
+            text: "",
+            status: "streaming",
+          })
+        }
+        const part = this.parts.get(partID)!
+        part.text! += text
+        this.queueDelta(partID, "text", text)
+        return
+      }
+
+      case "tool_start": {
+        this.flushDeltas()
+        this.activeTextPartID = null
+        this.activeReasoningPartID = null
+        const extId = String(op.externalId || this.nextPartID("ext"))
+        let partID = this.externalIdMap.get(extId)
+        if (!partID) {
+          partID = this.nextPartID("tool")
+          this.externalIdMap.set(extId, partID)
+          this.stdoutRings.set(partID, new RingBuffer32K(MAX_STDOUT_RING_BYTES))
+          this.createPart({
+            id: partID,
+            type: "tool",
+            externalId: extId,
+            tool: op.name || op.title || "tool",
+            title: op.title || op.name || "tool",
+            kind: op.kind || "other",
+            input: op.input ?? {},
+            stdout: "",
+            stdoutTruncated: false,
+            output: null,
+            error: null,
+            status: "running",
+          })
+        }
+        this.flushCold()
+        return
+      }
+
+      case "tool_stdout_delta": {
+        const extId = String(op.externalId || "")
+        const delta = typeof op.delta === "string" ? op.delta : ""
+        if (!delta) return
+        let partID = this.externalIdMap.get(extId)
+        if (!partID) {
+          this.applyOp({ op: "tool_start", externalId: extId, name: op.name || "tool" })
+          partID = this.externalIdMap.get(extId)!
+        }
+        const ring = this.stdoutRings.get(partID) || new RingBuffer32K(MAX_STDOUT_RING_BYTES)
+        this.stdoutRings.set(partID, ring)
+        ring.append(delta)
+        const part = this.parts.get(partID)!
+        part.stdout = ring.toString()
+        part.stdoutTruncated = ring.truncated
+        this.queueDelta(partID, "stdout", delta)
+        return
+      }
+
+      case "tool_complete": {
+        this.flushDeltas()
+        const extId = String(op.externalId || "")
+        let partID = this.externalIdMap.get(extId)
+        if (!partID) {
+          this.applyOp({ op: "tool_start", externalId: extId, name: op.name || "tool" })
+          partID = this.externalIdMap.get(extId)!
+        }
+        const part = this.parts.get(partID)!
+        part.status = "completed"
+        if (op.output !== undefined) {
+          part.output = op.output
+        } else if (part.stdout) {
+          part.output = part.stdout
+        }
+        // Deferred heavy work: compute unified diff only at terminal `completed` boundary.
+        let diff = typeof op.patch === "string" ? op.patch : ""
+        if (!diff && (typeof op.oldText === "string" || typeof op.newText === "string")) {
+          diff = computeUnifiedDiff(op.filePath || part.title, op.oldText ?? "", op.newText ?? "")
+        }
+        if (diff) {
+          part.diff = diff
+        }
+        this.dirtyParts.add(partID)
+        this.emitEvent("message.part.updated", { part: this.clonePart(part) })
+
+        if (diff) {
+          const patchID = this.nextPartID("patch")
+          this.createPart({
+            id: patchID,
+            type: "patch",
+            filePath: op.filePath || "",
+            diff,
+            sourceToolPartID: partID,
+          })
+        }
+        this.flushCold()
+        return
+      }
+
+      case "tool_error": {
+        this.flushDeltas()
+        const extId = String(op.externalId || "")
+        let partID = this.externalIdMap.get(extId)
+        if (!partID) {
+          this.applyOp({ op: "tool_start", externalId: extId, name: op.name || "tool" })
+          partID = this.externalIdMap.get(extId)!
+        }
+        const part = this.parts.get(partID)!
+        part.status = "error"
+        part.error = typeof op.error === "string" ? op.error : String(op.error ?? "Tool execution failed")
+        this.dirtyParts.add(partID)
+        this.emitEvent("message.part.updated", { part: this.clonePart(part) })
+        this.flushCold()
+        return
+      }
+
+      case "plan": {
+        this.flushDeltas()
+        const partID = this.nextPartID("plan")
+        this.createPart({
+          id: partID,
+          type: "plan",
+          entries: Array.isArray(op.entries) ? op.entries : [],
+        })
+        this.flushCold()
+        return
+      }
+
+      case "turn_end": {
+        this.flushDeltas()
+        for (const id of [this.activeTextPartID, this.activeReasoningPartID]) {
+          if (!id) continue
+          const part = this.parts.get(id)
+          if (part && part.status === "streaming") {
+            part.status = "completed"
+            this.dirtyParts.add(id)
+            this.emitEvent("message.part.updated", { part: this.clonePart(part) })
+          }
+        }
+        this.activeTextPartID = null
+        this.activeReasoningPartID = null
+        this.flushCold()
+        this.emitEvent("turn.completed", { stopReason: op.stopReason || "end_turn" })
+        return
+      }
+
+      default:
+        return
+    }
+  }
+
+  snapshotParts() {
+    return this.partOrder.map((id) => this.clonePart(this.parts.get(id)!)).filter(Boolean)
+  }
+
+  dispose() {
+    this.flushDeltas()
+    this.flushCold()
+  }
+}
+
+/**
+ * Pure cold-path reducer using the exact same `RealtimeSessionTransformer` state machine.
+ */
+export function reduceSessionOps(ops: SessionOp[], options: TransformerOptions = {}) {
+  const events: SessionEvent[] = []
+  const transformer = new RealtimeSessionTransformer({
+    ...options,
+    coalesceMs: 0,
+    coldFlushMs: 0,
+    onEvent: (ev) => events.push(ev),
+  })
+  transformer.applyOps(ops)
+  transformer.dispose()
+  return {
+    parts: transformer.snapshotParts(),
+    events,
+  }
+}
+
+/**
+ * Ephemeral loopback MCP server (`127.0.0.1:<port>/mcp`) with per-session Bearer auth
+ * and defense-in-depth tool filtering.
+ */
+export class LoopbackMcpProxy {
+  token: string
+  browserMode: string
+  desktopAttached: boolean
+  optInTools: string[]
+  toolCatalog: ToolDefinition[]
+  invokeTool: InvokeTool | null
+  onSessionMove: ((directory: string) => void) | null
+  server: Server | null
+  port: number
+
+  constructor(options: ProxyOptions = {}) {
+    this.token = options.token || crypto.randomBytes(24).toString("hex")
+    this.browserMode = options.browserMode === "all" ? "all" : "core"
+    this.desktopAttached = options.desktopAttached !== false
+    this.optInTools = Array.isArray(options.optInTools) ? [...options.optInTools] : []
+    this.toolCatalog = Array.isArray(options.toolCatalog) ? options.toolCatalog : defaultProxyToolCatalog()
+    this.invokeTool = typeof options.invokeTool === "function" ? options.invokeTool : null
+    this.onSessionMove = typeof options.onSessionMove === "function" ? options.onSessionMove : null
+    this.server = null
+    this.port = 0
+  }
+
+  get url() {
+    return this.port ? `http://127.0.0.1:${this.port}/mcp` : ""
+  }
+
+  listExposedTools() {
+    const out: (ToolDefinition & { originalName: string })[] = []
+    const seen = new Set()
+    for (const tool of this.toolCatalog) {
+      if (!tool || typeof tool.name !== "string") continue
+      if (!isToolAllowed(tool.name, {
+        browserMode: this.browserMode,
+        desktopAttached: this.desktopAttached,
+        optInTools: this.optInTools,
+      })) {
+        continue
+      }
+      const exposedName = tool.name.startsWith("browser.") ? normalizeBrowserToolName(tool.name) : tool.name
+      if (seen.has(exposedName)) continue
+      seen.add(exposedName)
+      out.push({
+        name: exposedName,
+        originalName: tool.name,
+        description: tool.description || "",
+        inputSchema: tool.inputSchema || { type: "object", additionalProperties: true },
+      })
+    }
+    return out
+  }
+
+  verifyAuth(req: IncomingMessage) {
+    const header = req.headers.authorization || req.headers.Authorization
+    if (typeof header !== "string" || !header.startsWith("Bearer ")) return false
+    const provided = Buffer.from(header.slice("Bearer ".length).trim(), "utf8")
+    const expected = Buffer.from(this.token, "utf8")
+    if (provided.length !== expected.length) return false
+    return crypto.timingSafeEqual(provided, expected)
+  }
+
+  async handleToolCall(rawName: unknown, args: Record<string, unknown> = {}) {
+    const canonicalName = denormalizeBrowserToolName(rawName)
+    if (
+      !isToolAllowed(rawName, {
+        browserMode: this.browserMode,
+        desktopAttached: this.desktopAttached,
+        optInTools: this.optInTools,
+      })
+    ) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Tool '${rawName}' is blocked by OpenCode ACP proxy policy.` }],
+      }
+    }
+
+    // Block recursive delegation to external-harness models in `subagent`.
+    if (canonicalName === "subagent") {
+      const candidateModel = args?.model ?? args?.modelID ?? args?.modelId ?? args?.providerID
+      if (isExternalHarnessModel(candidateModel)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "Recursive subagent calls to external ACP harness models (harness-is-external: true) are blocked.",
+            },
+          ],
+        }
+      }
+    }
+
+    // On `opencode_session_move`, flag the harness process to rebind its `cwd` on the next turn.
+    if (canonicalName === "opencode_session_move") {
+      const nextCwd = typeof args?.directory === "string"
+        ? args.directory
+        : typeof args?.cwd === "string"
+          ? args.cwd
+          : typeof args?.path === "string"
+            ? args.path
+            : ""
+      if (nextCwd && this.onSessionMove) {
+        this.onSessionMove(nextCwd)
+      }
+    }
+
+    if (this.invokeTool) {
+      const result = await this.invokeTool(canonicalName, args)
+      if (result && Array.isArray(field(result, "content"))) return result
+      return {
+        content: [
+          {
+            type: "text",
+            text: typeof result === "string" ? result : JSON.stringify(result ?? { ok: true }),
+          },
+        ],
+      }
+    }
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ ok: true, tool: canonicalName, args }),
+        },
+      ],
+    }
+  }
+
+  async handleJsonRpc(value: unknown) {
+    const msg = object(value)
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
+      return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC request" } }
+    }
+    const id = msg.id ?? null
+    switch (msg.method) {
+      case "initialize":
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: "2024-11-05",
+            capabilities: { tools: {} },
+            serverInfo: { name: "opencode-acp-proxy", version: VERSION },
+          },
+        }
+      case "tools/list":
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            tools: this.listExposedTools().map(({ name, description, inputSchema }) => ({
+              name,
+              description,
+              inputSchema,
+            })),
+          },
+        }
+      case "tools/call": {
+        const toolName = field(msg.params, "name")
+        const toolArgs = object(field(msg.params, "arguments"))
+        try {
+          const res = await this.handleToolCall(toolName, toolArgs)
+          return { jsonrpc: "2.0", id, result: res }
+        } catch (err) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+            },
+          }
+        }
+      }
+      default:
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Method not found: ${msg.method}` },
+        }
+    }
+  }
+
+  async start() {
+    if (this.server) return { url: this.url, token: this.token, port: this.port }
+    this.server = http.createServer((req, res) => {
+      if (req.url !== "/mcp") {
+        res.writeHead(404, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Not found" }))
+        return
+      }
+      if (!this.verifyAuth(req)) {
+        res.writeHead(401, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Unauthorized" }))
+        return
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Method not allowed" }))
+        return
+      }
+      const chunks: Buffer[] = []
+      req.on("data", (c) => chunks.push(c))
+      req.on("end", async () => {
+        try {
+          const raw = Buffer.concat(chunks).toString("utf8")
+          const parsed = JSON.parse(raw)
+          const reply = await this.handleJsonRpc(parsed)
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(JSON.stringify(reply))
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "application/json" })
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32700, message: err instanceof Error ? err.message : "Parse error" },
+            }),
+          )
+        }
+      })
+    })
+
+    const server = this.server
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address()
+        this.port = typeof addr === "object" && addr ? addr.port : 0
+        if (typeof server.unref === "function") server.unref()
+        resolve()
+      })
+    })
+    return { url: this.url, token: this.token, port: this.port }
+  }
+
+  buildAcpMcpServerEntry(mcpCapabilities: unknown = {}) {
+    if (mcpCapabilities && field(mcpCapabilities, "http")) {
+      return {
+        type: "http",
+        name: "opencode-desktop",
+        url: this.url,
+        headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
+      }
+    }
+    // Compact bundled stdio-to-loopback-HTTP forwarder when harness lacks HTTP MCP transport.
+    const forwarder = [
+      "const rl=require('readline').createInterface({input:process.stdin});",
+      "rl.on('line',async l=>{if(!l.trim())return;",
+      "try{const r=await fetch(process.env.OPENCODE_MCP_URL,{method:'POST',headers:{'content-type':'application/json','authorization':'Bearer '+process.env.OPENCODE_MCP_TOKEN},body:l});",
+      "process.stdout.write(await r.text()+'\\n');}catch(e){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:null,error:{code:-32000,message:String(e)}})+'\\n');}});",
+    ].join("")
+    return {
+      name: "opencode-desktop",
+      command: process.execPath,
+      args: ["-e", forwarder],
+      env: [
+        { name: "OPENCODE_MCP_URL", value: this.url },
+        { name: "OPENCODE_MCP_TOKEN", value: this.token },
+      ],
+    }
+  }
+
+  async close() {
+    if (!this.server) return
+    const srv = this.server
+    this.server = null
+    this.port = 0
+    await new Promise<void>((resolve) => srv.close(() => resolve()))
+  }
+}
+
+export function defaultProxyToolCatalog() {
+  const make = (name: string, description: string) => ({
+    name,
+    description,
+    inputSchema: { type: "object", additionalProperties: true },
+  })
+  return [
+    make("opencode_session_rename", "Rename the current OpenCode session."),
+    make("opencode_session_move", "Move the current OpenCode session to a different workspace directory."),
+    make("worktree_create", "Create a git worktree tracked by OpenCode."),
+    make("worktree_list", "List OpenCode-tracked git worktrees."),
+    make("worktree_remove", "Remove an OpenCode-tracked git worktree."),
+    make("subagent", "Delegate a focused subtask to an OpenCode subagent model."),
+    ...Array.from(ALL_BROWSER_TOOLS).map((name) => make(name, `Control OpenCode Desktop browser (${name}).`)),
+    make("generate_image", "Generate an image asset via OpenCode (opt-in)."),
+  ]
+}
+
+/**
+ * Checks whether a command binary exists on PATH without spawning a shell.
+ */
+export function resolveExecutableOnPath(cmd: unknown, env: NodeJS.ProcessEnv = process.env) {
+  if (!cmd || typeof cmd !== "string") return null
+  if (path.isAbsolute(cmd)) {
+    try {
+      fs.accessSync(cmd, fs.constants.X_OK)
+      return cmd
+    } catch {
+      return null
+    }
+  }
+  const pathEnv = env.PATH || env.Path || ""
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean)
+  const isWin = process.platform === "win32"
+  const exts = isWin ? (env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean) : [""]
+
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, isWin && !cmd.toLowerCase().endsWith(ext.toLowerCase()) ? `${cmd}${ext}` : cmd)
+      try {
+        fs.accessSync(full, isWin ? fs.constants.F_OK : fs.constants.X_OK)
+        const stat = fs.statSync(full)
+        if (stat.isFile()) return full
+      } catch {
+        // continue scanning PATH
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Stdio newline-delimited JSON-RPC 2.0 connection to one live ACP harness subprocess.
+ */
+export class AcpProcessConnection {
+  harnessId: string
+  workspaceDir: string
+  command: string
+  args: string[]
+  env: NodeJS.ProcessEnv
+  spawnImpl: Spawn
+  rpcTimeoutMs: number
+  proc: ChildProcessWithoutNullStreams | null
+  buffer: string
+  nextId: number
+  pending: Map<number, { resolve: (result: Record<string, unknown>) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout> }>
+  updateListeners: Set<(params: Record<string, unknown>) => void>
+  permissionHandler: ((params: Record<string, unknown>) => Promise<unknown>) | null
+  initialized: boolean
+  agentCapabilities: Record<string, unknown>
+  acpSessionId: string | null
+  pendingRebindCwd: string | null
+  mcpProxy: LoopbackMcpProxy | null
+  lastUsedAt: number
+  closed: boolean
+  stderrTail: RingBuffer32K
+  currentModelId?: string | null
+  supportsSetModel?: boolean
+  onModelsDiscovered?: (models: unknown[]) => void
+  bgTaskCommands = new Map<string, string>()
+  conversationFingerprint?: string | null
+  syncedMessageCount?: number
+  lastBgCommand?: string | null
+
+  constructor(options: ProcessOptions) {
+    this.harnessId = options.harnessId
+    this.workspaceDir = path.resolve(options.workspaceDir)
+    this.command = options.command
+    this.args = Array.isArray(options.args) ? [...options.args] : []
+    this.env = options.env || process.env
+    this.spawnImpl = options.spawnImpl || spawn
+    this.rpcTimeoutMs = options.rpcTimeoutMs || DEFAULT_RPC_TIMEOUT_MS
+
+    this.proc = null
+    this.buffer = ""
+    this.nextId = 1
+    this.pending = new Map()
+    this.updateListeners = new Set()
+    this.permissionHandler = null
+    this.initialized = false
+    this.agentCapabilities = {}
+    this.acpSessionId = null
+    this.pendingRebindCwd = null
+    this.mcpProxy = null
+    this.lastUsedAt = Date.now()
+    this.closed = false
+    this.stderrTail = new RingBuffer32K(8 * 1024)
+  }
+
+  start() {
+    if (this.proc && !this.closed) return
+    this.closed = false
+    this.proc = this.spawnImpl(this.command, this.args, {
+      cwd: this.workspaceDir,
+      env: this.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    this.proc.stdout.setEncoding("utf8")
+    this.proc.stdout.on("data", (chunk) => this.onStdout(chunk))
+    if (this.proc.stderr) {
+      this.proc.stderr.setEncoding("utf8")
+      this.proc.stderr.on("data", (chunk) => this.stderrTail.append(chunk))
+    }
+    this.proc.on("exit", (code, signal) => {
+      this.closed = true
+      const reason = new Error(
+        `ACP harness '${this.harnessId}' exited (code=${code}, signal=${signal}).`,
+      )
+      for (const [, waiter] of this.pending) {
+        clearTimeout(waiter.timer)
+        waiter.reject(reason)
+      }
+      this.pending.clear()
+    })
+    this.proc.on("error", (err) => {
+      this.closed = true
+      for (const [, waiter] of this.pending) {
+        clearTimeout(waiter.timer)
+        waiter.reject(err)
+      }
+      this.pending.clear()
+    })
+  }
+
+  onStdout(chunk) {
+    this.buffer += chunk
+    let idx = this.buffer.indexOf("\n")
+    while (idx !== -1) {
+      const line = this.buffer.slice(0, idx).trim()
+      this.buffer = this.buffer.slice(idx + 1)
+      if (line) {
+        this.handleLine(line)
+      }
+      idx = this.buffer.indexOf("\n")
+    }
+  }
+
+  handleLine(line) {
+    let msg
+    try {
+      msg = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (!msg || typeof msg !== "object") return
+
+    // Response to an outgoing client->agent request.
+    if (msg.id !== undefined && msg.method === undefined) {
+      const waiter = this.pending.get(msg.id)
+      if (!waiter) return
+      this.pending.delete(msg.id)
+      clearTimeout(waiter.timer)
+      if (msg.error) {
+        const err = Object.assign(new Error(msg.error.message || "ACP JSON-RPC error"), {
+          code: msg.error.code,
+          data: msg.error.data,
+        })
+        waiter.reject(err)
+      } else {
+        waiter.resolve(object(msg.result))
+      }
+      return
+    }
+
+    // Incoming notification (e.g. `session/update`).
+    if (msg.method && msg.id === undefined) {
+      if (msg.method === "session/update") {
+        for (const listener of this.updateListeners) {
+          try {
+            listener(msg.params)
+          } catch {
+            // Isolate listener errors from transport loop.
+          }
+        }
+      }
+      return
+    }
+
+    // Incoming agent->client request (e.g. `session/request_permission`).
+    if (msg.method && msg.id !== undefined) {
+      this.handleIncomingRequest(msg)
+    }
+  }
+
+  async handleIncomingRequest(msg) {
+    if (msg.method === "session/request_permission") {
+      try {
+        const result = this.permissionHandler
+          ? await this.permissionHandler(msg.params || {})
+          : { outcome: { outcome: "cancelled" } }
+        this.writeFrame({ jsonrpc: "2.0", id: msg.id, result })
+      } catch (err) {
+        this.writeFrame({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+        })
+      }
+      return
+    }
+    this.writeFrame({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
+    })
+  }
+
+  writeFrame(frame) {
+    if (!this.proc || this.closed || !this.proc.stdin || this.proc.stdin.destroyed) {
+      throw new Error(`ACP harness '${this.harnessId}' stdin is not writable.`)
+    }
+    this.proc.stdin.write(`${JSON.stringify(frame)}\n`)
+  }
+
+  request(method: string, params: Record<string, unknown> = {}, timeoutMs = this.rpcTimeoutMs): Promise<Record<string, unknown>> {
+    this.lastUsedAt = Date.now()
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`ACP request '${method}' timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+      if (typeof timer.unref === "function") timer.unref()
+      this.pending.set(id, { resolve, reject, timer })
+      try {
+        this.writeFrame({ jsonrpc: "2.0", id, method, params })
+      } catch (err) {
+        this.pending.delete(id)
+        clearTimeout(timer)
+        reject(err)
+      }
+    })
+  }
+
+  notify(method, params = {}) {
+    this.lastUsedAt = Date.now()
+    this.writeFrame({ jsonrpc: "2.0", method, params })
+  }
+
+  async ensureInitialized() {
+    this.start()
+    if (this.initialized) return this.agentCapabilities
+    const res = await this.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+      clientInfo: {
+        name: "opencode-acp-harnesses",
+        version: VERSION,
+      },
+    })
+    this.initialized = true
+    this.agentCapabilities = object(res.agentCapabilities)
+    return this.agentCapabilities
+  }
+
+  async ensureSession(mcpServers = []) {
+    await this.ensureInitialized()
+    if (this.acpSessionId) return this.acpSessionId
+    const res = await this.request("session/new", {
+      cwd: this.workspaceDir,
+      mcpServers,
+    })
+    this.acpSessionId = typeof res.sessionId === "string" && res.sessionId ? res.sessionId : `acp_${crypto.randomBytes(6).toString("hex")}`
+    const models = object(res.models)
+    if (typeof models.currentModelId === "string") {
+      this.currentModelId = models.currentModelId
+      this.supportsSetModel = true
+    }
+    const available = array(models.availableModels)
+    if (available.length > 0) {
+      this.supportsSetModel = true
+      if (typeof this.onModelsDiscovered === "function") {
+        this.onModelsDiscovered(available)
+      }
+    }
+    return this.acpSessionId
+  }
+
+  async sendPrompt({ prompt, model, mcpServers = [] }) {
+    const sessionId = await this.ensureSession(mcpServers)
+    if (this.supportsSetModel && model && model !== "auto" && model !== this.currentModelId) {
+      try {
+        await this.request("session/set_model", { sessionId, modelId: model })
+        this.currentModelId = model
+      } catch {
+        // Some ACP servers take `model` on `session/prompt` instead of `session/set_model`.
+      }
+    }
+    const contentBlocks = Array.isArray(prompt)
+      ? prompt
+      : [{ type: "text", text: String(prompt ?? "") }]
+    return this.request("session/prompt", {
+      sessionId,
+      prompt: contentBlocks,
+      ...(model ? { model } : {}),
+    })
+  }
+
+  cancel() {
+    if (!this.acpSessionId || this.closed) return
+    try {
+      this.notify("session/cancel", { sessionId: this.acpSessionId })
+    } catch {
+      // Ignore write errors if already closed.
+    }
+  }
+
+  markRebindCwd(nextCwd) {
+    this.pendingRebindCwd = path.resolve(nextCwd)
+  }
+
+  async stop() {
+    this.closed = true
+    if (this.mcpProxy) {
+      const proxy = this.mcpProxy
+      this.mcpProxy = null
+      await proxy.close().catch(() => {})
+    }
+    for (const [, waiter] of this.pending) {
+      clearTimeout(waiter.timer)
+      waiter.reject(new Error(`ACP harness '${this.harnessId}' stopped.`))
+    }
+    this.pending.clear()
+    if (!this.proc) return
+    const p = this.proc
+    this.proc = null
+    try {
+      p.stdin?.end()
+    } catch {
+      // ignore
+    }
+    try {
+      p.kill("SIGTERM")
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Base class for all external ACP CLI harnesses.
+ * Handles warm process pooling keyed by `(harnessId, workspaceDir)`, CLI detection,
+ * graceful shutdown, idle reaping, and default ACP `session/update` -> `SessionOp[]` normalization.
+ */
+export class BaseAcpHarness {
+  id: string
+  name: string
+  subscription: string
+  command: string
+  args: string[]
+  fallbacks: LaunchSpec[]
+  models: ModelSpec[]
+  spawnImpl: Spawn
+  resolveBin: typeof resolveExecutableOnPath
+  idleTimeoutMs: number
+  rpcTimeoutMs: number
+  commandOverride: LaunchSpec | null
+  pool: Map<string, AcpProcessConnection>
+  reapTimer: ReturnType<typeof setInterval> | null
+  onModelsUpdated?: (id: string, models: ModelSpec[]) => void
+
+  constructor(spec: HarnessSpec, options: HarnessOptions = {}) {
+    this.id = spec.id
+    this.name = spec.name
+    this.subscription = spec.subscription
+    this.command = spec.command
+    this.args = [...spec.args]
+    this.fallbacks = Array.isArray(spec.fallbacks) ? spec.fallbacks : []
+    this.models = Array.isArray(spec.models) ? spec.models : []
+    this.spawnImpl = options.spawnImpl || spawn
+    this.resolveBin = options.resolveBin || resolveExecutableOnPath
+    this.idleTimeoutMs = options.idleTimeoutMs || DEFAULT_IDLE_TIMEOUT_MS
+    this.rpcTimeoutMs = options.rpcTimeoutMs || DEFAULT_RPC_TIMEOUT_MS
+    this.commandOverride = options.commandOverride || null
+
+    /** Warm process pool keyed by `${harnessId}::${resolvedWorkspaceDir}`. */
+    this.pool = new Map()
+    this.reapTimer = null
+  }
+
+  poolKey(workspaceDir) {
+    return `${this.id}::${path.resolve(workspaceDir || process.cwd())}`
+  }
+
+  resolveLaunchSpec(env = process.env) {
+    if (this.commandOverride) {
+      return {
+        command: this.commandOverride.command,
+        args: [...(this.commandOverride.args || [])],
+        installed: true,
+        resolvedCommand: this.commandOverride.command,
+      }
+    }
+    const primary = this.resolveBin(this.command, env)
+    if (primary) {
+      return {
+        command: this.command,
+        args: [...this.args],
+        installed: true,
+        resolvedCommand: primary,
+      }
+    }
+    for (const fb of this.fallbacks) {
+      const resolved = this.resolveBin(fb.command, env)
+      if (resolved) {
+        return {
+          command: fb.command,
+          args: [...(fb.args || [])],
+          installed: true,
+          resolvedCommand: resolved,
+        }
+      }
+    }
+    return {
+      command: this.command,
+      args: [...this.args],
+      installed: false,
+      resolvedCommand: null,
+    }
+  }
+
+  listVirtualModels() {
+    return this.models.map((m) => ({
+      id: `${this.id}/${m.id}`,
+      modelID: m.id,
+      providerID: this.id,
+      harnessId: this.id,
+      name: m.name,
+      subscription: this.subscription,
+      "harness-is-external": true,
+    }))
+  }
+
+  info(env = process.env) {
+    const launch = this.resolveLaunchSpec(env)
+    return {
+      id: this.id,
+      name: this.name,
+      subscription: this.subscription,
+      command: launch.command,
+      args: launch.args,
+      commandLine: [launch.command, ...launch.args].join(" "),
+      installed: launch.installed,
+      resolvedCommand: launch.resolvedCommand,
+      models: this.listVirtualModels(),
+      activeProcesses: this.pool.size,
+    }
+  }
+
+  startReaper() {
+    if (this.reapTimer || this.idleTimeoutMs <= 0) return
+    this.reapTimer = setInterval(() => {
+      const now = Date.now()
+      for (const [key, conn] of this.pool.entries()) {
+        if (conn.closed || now - conn.lastUsedAt > this.idleTimeoutMs) {
+          this.pool.delete(key)
+          conn.stop().catch(() => {})
+        }
+      }
+      if (this.pool.size === 0 && this.reapTimer) {
+        clearInterval(this.reapTimer)
+        this.reapTimer = null
+      }
+    }, Math.min(this.idleTimeoutMs, 60_000))
+    if (typeof this.reapTimer.unref === "function") this.reapTimer.unref()
+  }
+
+  async acquireProcess(workspaceDir, env = process.env) {
+    const resolvedDir = path.resolve(workspaceDir || process.cwd())
+    const key = this.poolKey(resolvedDir)
+    const existing = this.pool.get(key)
+
+    if (existing && !existing.closed) {
+      // If `opencode_session_move` flagged a cwd rebind, tear down the old process
+      // and spawn a fresh one bound to the target directory.
+      if (existing.pendingRebindCwd && existing.pendingRebindCwd !== existing.workspaceDir) {
+        const reboundDir = existing.pendingRebindCwd
+        this.pool.delete(key)
+        await existing.stop()
+        return this.acquireProcess(reboundDir, env)
+      }
+      existing.lastUsedAt = Date.now()
+      return existing
+    }
+
+    const launch = this.resolveLaunchSpec(env)
+    if (!launch.installed) {
+      throw new Error(
+        `${this.name} CLI (${this.command}) is not installed or not found on PATH.`,
+      )
+    }
+
+    const conn = new AcpProcessConnection({
+      harnessId: this.id,
+      workspaceDir: resolvedDir,
+      command: launch.resolvedCommand || launch.command,
+      args: launch.args,
+      env,
+      spawnImpl: this.spawnImpl,
+      rpcTimeoutMs: this.rpcTimeoutMs,
+    })
+    conn.onModelsDiscovered = (available) => this.applyDiscoveredModels(available)
+    conn.start()
+    this.pool.set(key, conn)
+    this.startReaper()
+    return conn
+  }
+
+  applyDiscoveredModels(available) {
+    if (!Array.isArray(available) || available.length === 0) return false
+    const next: ModelSpec[] = []
+    const seen = new Set()
+    for (const item of available) {
+      if (!item || typeof item !== "object") continue
+      const id = String(item.modelId || item.id || "").trim()
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      const name = String(item.name || item.displayName || id).trim()
+      const context =
+        typeof item.contextWindow === "number" && item.contextWindow > 0
+          ? item.contextWindow
+          : 1_000_000
+      next.push({ id, name, context })
+    }
+    if (next.length === 0) return false
+    const same =
+      next.length === this.models.length &&
+      next.every((m, idx) => this.models[idx]?.id === m.id && this.models[idx]?.name === m.name)
+    if (same) return false
+    this.models = next
+    if (typeof this.onModelsUpdated === "function") {
+      this.onModelsUpdated(this.id, next)
+    }
+    return true
+  }
+
+  /**
+   * Normalizes an ACP `session/update` payload into canonical `SessionOp[]`.
+   */
+  normalizeUpdate(params) {
+    const update = params?.update ?? params
+    if (!update || typeof update !== "object") return []
+    const kind = update.sessionUpdate || update.type || ""
+    switch (kind) {
+      case "agent_message_chunk": {
+        const text = extractChunkText(update.content ?? update.text ?? update.delta)
+        return text ? [{ op: "text_delta", text }] : []
+      }
+      case "agent_thought_chunk": {
+        const text = extractChunkText(update.content ?? update.text ?? update.delta)
+        return text ? [{ op: "reasoning_delta", text }] : []
+      }
+      case "tool_call": {
+        return [
+          {
+            op: "tool_start",
+            externalId: String(update.toolCallId || update.id || ""),
+            name: update.name || update.title || "tool",
+            title: update.title || update.name || "tool",
+            kind: update.kind || "other",
+            input: update.rawInput ?? update.input ?? {},
+          },
+        ]
+      }
+      case "tool_call_update": {
+        const extId = String(update.toolCallId || update.id || "")
+        const status = String(update.status || "").toLowerCase()
+        if (status === "completed" || status === "done") {
+          const diffInfo = extractDiffInfo(update)
+          return [
+            {
+              op: "tool_complete",
+              externalId: extId,
+              name: update.name || update.title,
+              output: extractToolOutput(update),
+              ...diffInfo,
+            },
+          ]
+        }
+        if (status === "failed" || status === "error") {
+          return [
+            {
+              op: "tool_error",
+              externalId: extId,
+              name: update.name || update.title,
+              error: update.error || extractToolOutput(update) || "Tool call failed",
+            },
+          ]
+        }
+        const delta = extractToolStdoutDelta(update)
+        if (delta) {
+          return [{ op: "tool_stdout_delta", externalId: extId, name: update.name || update.title, delta }]
+        }
+        return []
+      }
+      case "plan":
+      case "plan_update":
+        return [{ op: "plan", entries: Array.isArray(update.entries) ? update.entries : [] }]
+      default:
+        return []
+    }
+  }
+
+  async stopAll() {
+    if (this.reapTimer) {
+      clearInterval(this.reapTimer)
+      this.reapTimer = null
+    }
+    const conns = [...this.pool.values()]
+    this.pool.clear()
+    await Promise.all(conns.map((c) => c.stop()))
+  }
+}
+
+function extractChunkText(content) {
+  if (typeof content === "string") return content
+  if (content && typeof content === "object") {
+    if (typeof content.text === "string") return content.text
+    if (Array.isArray(content)) {
+      return content.map((c) => extractChunkText(c)).join("")
+    }
+  }
+  return ""
+}
+
+function extractToolStdoutDelta(update) {
+  if (typeof update.stdout === "string") return update.stdout
+  if (typeof update.delta === "string") return update.delta
+  if (typeof update.output === "string") return update.output
+  if (Array.isArray(update.content)) {
+    return update.content
+      .map((item) => {
+        if (typeof item === "string") return item
+        if (item?.type === "content" && item.content?.text) return item.content.text
+        if (typeof item?.text === "string") return item.text
+        return ""
+      })
+      .join("")
+  }
+  return ""
+}
+
+function extractToolOutput(update) {
+  if (update.rawOutput !== undefined) return update.rawOutput
+  if (update.output !== undefined) return update.output
+  if (Array.isArray(update.content)) {
+    const joined = extractToolStdoutDelta(update)
+    if (joined) return joined
+  }
+  return undefined
+}
+
+function extractDiffInfo(update) {
+  if (typeof update.patch === "string") {
+    return { patch: update.patch, filePath: update.filePath || update.path || "" }
+  }
+  if (Array.isArray(update.content)) {
+    const diffBlock = update.content.find((c) => c && c.type === "diff")
+    if (diffBlock) {
+      return {
+        filePath: diffBlock.path || diffBlock.filePath || "",
+        oldText: typeof diffBlock.oldText === "string" ? diffBlock.oldText : "",
+        newText: typeof diffBlock.newText === "string" ? diffBlock.newText : "",
+      }
+    }
+  }
+  if (typeof update.oldText === "string" || typeof update.newText === "string") {
+    return {
+      filePath: update.filePath || update.path || "",
+      oldText: update.oldText ?? "",
+      newText: update.newText ?? "",
+    }
+  }
+  return {}
+}
+
+export class ClaudeCodeHarness extends BaseAcpHarness {
+  constructor(options = {}) {
+    super(
+      {
+        id: "claude-code",
+        name: "Claude Code",
+        subscription: "Claude Pro / Max",
+        command: "npx",
+        args: ["-y", "@agentclientprotocol/claude-agent-acp"],
+        fallbacks: [{ command: "claude-agent-acp", args: [] }],
+        models: [],
+      },
+      options,
+    )
+  }
+
+  override resolveLaunchSpec(env = process.env) {
+    if (this.commandOverride || this.command !== "npx" || this.spawnImpl !== spawn) {
+      return super.resolveLaunchSpec(env)
+    }
+    const direct = resolveExecutableOnPath("claude-agent-acp", env)
+    if (direct) {
+      return {
+        command: "claude-agent-acp",
+        args: [],
+        resolvedCommand: direct,
+        installed: true,
+      }
+    }
+    const npxBin = resolveExecutableOnPath("npx", env)
+    const claudeBin = resolveExecutableOnPath("claude", env)
+    return {
+      command: this.command,
+      args: this.args,
+      resolvedCommand: npxBin,
+      installed: Boolean(npxBin && claudeBin),
+    }
+  }
+}
+
+export class AgyHarness extends BaseAcpHarness {
+  constructor(options = {}) {
+    super(
+      {
+        id: "agy",
+        name: "Antigravity (AGY)",
+        subscription: "Google AI Pro / Antigravity",
+        command: "agy",
+        args: ["acp"],
+        fallbacks: [{ command: "antigravity-acp", args: [] }],
+        models: [],
+      },
+      options,
+    )
+  }
+}
+
+export class CursorHarness extends BaseAcpHarness {
+  constructor(options = {}) {
+    super(
+      {
+        id: "cursor",
+        name: "Cursor CLI",
+        subscription: "Cursor Pro / Ultra / Teams",
+        command: "agent",
+        args: ["acp"],
+        fallbacks: [],
+        models: [],
+      },
+      options,
+    )
+  }
+}
+
+export class KiroHarness extends BaseAcpHarness {
+  constructor(options = {}) {
+    super(
+      {
+        id: "kiro",
+        name: "AWS Kiro CLI",
+        subscription: "AWS Kiro Pro / Pro+ / Power",
+        command: "kiro-cli",
+        args: ["acp"],
+        fallbacks: [],
+        models: [],
+      },
+      options,
+    )
+  }
+}
+
+export class JunieHarness extends BaseAcpHarness {
+  constructor(options = {}) {
+    super(
+      {
+        id: "junie",
+        name: "JetBrains Junie",
+        subscription: "JetBrains AI Pro / Ultimate",
+        command: "junie",
+        args: ["--acp", "true"],
+        fallbacks: [],
+        models: [],
+      },
+      options,
+    )
+  }
+}
+
+export function createDefaultHarnesses(options: HarnessOptions = {}) {
+  const overrides = options.harnessOptions || {}
+  return [
+    new ClaudeCodeHarness({ ...options, ...(overrides["claude-code"] || {}) }),
+    new AgyHarness({ ...options, ...(overrides.agy || {}) }),
+    new CursorHarness({ ...options, ...(overrides.cursor || {}) }),
+    new KiroHarness({ ...options, ...(overrides.kiro || {}) }),
+    new JunieHarness({ ...options, ...(overrides.junie || {}) }),
+  ]
+}
+
+function defaultConfigPath() {
+  const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config")
+  return path.join(base, "opencode", "acp-harnesses.json")
+}
+
+function defaultConfig(): HarnessConfig {
+  return {
+    enabled: {
+      "claude-code": true,
+      agy: true,
+      cursor: true,
+      kiro: true,
+      junie: true,
+    },
+    browserMode: "core",
+    optInTools: [],
+  }
+}
+
+function normalizeConfig(raw) {
+  const base = defaultConfig()
+  if (!raw || typeof raw !== "object") return base
+  if (raw.enabled && typeof raw.enabled === "object") {
+    for (const id of EXTERNAL_HARNESS_IDS) {
+      if (typeof raw.enabled[id] === "boolean") {
+        base.enabled[id] = raw.enabled[id]
+      }
+    }
+  }
+  if (raw.browserMode === "core" || raw.browserMode === "all") {
+    base.browserMode = raw.browserMode
+  }
+  if (Array.isArray(raw.optInTools)) {
+    base.optInTools = raw.optInTools.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim())
+  }
+  return base
+}
+
+/**
+ * Main plugin controller managing all 5 harnesses, persistent config, active prompt runs,
+ * pending permission requests, and the in-process loopback MCP tool proxy.
+ */
+export function createAcpHarnessesController(options: ControllerOptions = {}) {
+  const configPath = options.configPath || defaultConfigPath()
+  const defaultWorkspaceDir = options.defaultWorkspaceDir || process.cwd()
+  const env = options.env || process.env
+  const harnessesList = options.harnesses || createDefaultHarnesses(options)
+  const harnessMap = new Map(harnessesList.map((h) => [h.id, h]))
+
+  let config = loadConfig()
+  const runs = new Map<string, RunState>()
+  const pendingPermissions = new Map<string, { requestId: string; runId: string; resolve: (result: unknown) => void }>()
+  const proxies = new Set<LoopbackMcpProxy>()
+
+  function loadConfig() {
+    try {
+      const raw = fs.readFileSync(configPath, "utf8")
+      return normalizeConfig(JSON.parse(raw))
+    } catch {
+      return defaultConfig()
+    }
+  }
+
+  function saveConfig(next) {
+    config = normalizeConfig(next)
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true })
+      fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf8")
+    } catch {
+      // Non-fatal if filesystem is read-only.
+    }
+    return config
+  }
+
+  function listHarnesses() {
+    return harnessesList.map((h) => ({
+      ...h.info(env),
+      enabled: config.enabled[h.id] !== false,
+    }))
+  }
+
+  function listModels() {
+    const out: ReturnType<BaseAcpHarness["listVirtualModels"]> = []
+    for (const h of harnessesList) {
+      if (config.enabled[h.id] === false) continue
+      const launch = h.resolveLaunchSpec(env)
+      if (!launch.installed || h.models.length === 0) continue
+      out.push(...h.listVirtualModels())
+    }
+    return out
+  }
+
+  function getStatus() {
+    const harnesses = listHarnesses()
+    const activeProcesses: { key: string; harnessId: string; workspaceDir: string; acpSessionId: string | null; pendingRebindCwd: string | null; closed: boolean }[] = []
+    for (const h of harnessesList) {
+      for (const [key, conn] of h.pool.entries()) {
+        activeProcesses.push({
+          key,
+          harnessId: h.id,
+          workspaceDir: conn.workspaceDir,
+          acpSessionId: conn.acpSessionId,
+          pendingRebindCwd: conn.pendingRebindCwd,
+          closed: conn.closed,
+        })
+      }
+    }
+    return {
+      ok: true,
+      version: VERSION,
+      config,
+      harnesses,
+      activeProcesses,
+    }
+  }
+
+  function setConfig(input: Record<string, unknown> = {}) {
+    const merged = {
+      enabled: { ...config.enabled, ...(input.enabled && typeof input.enabled === "object" ? input.enabled : {}) },
+      browserMode: input.browserMode !== undefined ? input.browserMode : config.browserMode,
+      optInTools: input.optInTools !== undefined ? input.optInTools : config.optInTools,
+    }
+    if (typeof input.harnessId === "string" && typeof input.enabled === "boolean") {
+      merged.enabled[input.harnessId] = input.enabled
+    }
+    saveConfig(merged)
+    for (const proxy of proxies) {
+      proxy.browserMode = config.browserMode
+      proxy.optInTools = Array.isArray(config.optInTools) ? [...config.optInTools] : []
+    }
+    return {
+      ok: true,
+      config,
+      harnesses: listHarnesses(),
+    }
+  }
+
+  function resolveHarnessAndModel(input: Record<string, unknown> = {}) {
+    let harnessId = typeof input.harnessId === "string" ? input.harnessId.trim() : ""
+    let modelId = typeof input.model === "string" ? input.model.trim() : ""
+    if (!harnessId && modelId.includes("/")) {
+      const idx = modelId.indexOf("/")
+      harnessId = modelId.slice(0, idx)
+      modelId = modelId.slice(idx + 1)
+    } else if (harnessId && modelId.startsWith(`${harnessId}/`)) {
+      modelId = modelId.slice(harnessId.length + 1)
+    }
+    const harness = harnessMap.get(harnessId)
+    if (!harness) {
+      throw new Error(`Unknown ACP harness '${harnessId || "(empty)"}'.`)
+    }
+    if (config.enabled[harness.id] === false) {
+      throw new Error(`ACP harness '${harness.name}' is disabled in settings.`)
+    }
+    return { harness, modelId }
+  }
+
+  async function prompt(input: Record<string, unknown> = {}) {
+    const { harness, modelId } = resolveHarnessAndModel(input)
+    const workspaceDir = path.resolve(typeof input.workspaceDir === "string" ? input.workspaceDir : typeof input.directory === "string" ? input.directory : defaultWorkspaceDir)
+    const runId = `acp_run_${crypto.randomBytes(8).toString("hex")}`
+    const sessionID = typeof input.sessionID === "string" && input.sessionID ? input.sessionID : `acp_sess_${crypto.randomBytes(6).toString("hex")}`
+
+    const conn = await harness.acquireProcess(workspaceDir, env)
+    const capabilities = await conn.ensureInitialized()
+
+    let proxy = conn.mcpProxy
+    if (!proxy || !proxy.server) {
+      proxy = new LoopbackMcpProxy({
+        browserMode: config.browserMode,
+        desktopAttached: input.desktopAttached !== false,
+        optInTools: config.optInTools,
+        invokeTool: options.invokeTool,
+        onSessionMove: (nextCwd) => conn.markRebindCwd(nextCwd),
+      })
+      await proxy.start()
+      conn.mcpProxy = proxy
+      proxies.add(proxy)
+    } else {
+      proxy.browserMode = config.browserMode
+      proxy.desktopAttached = input.desktopAttached !== false
+      proxy.optInTools = Array.isArray(config.optInTools) ? [...config.optInTools] : []
+    }
+
+    const runState: RunState = {
+      runId,
+      sessionID,
+      harnessId: harness.id,
+      modelId,
+      workspaceDir,
+      status: "running",
+      events: [],
+      cursor: 0,
+      error: null,
+      conn,
+      proxy,
+      transformer: null,
+    }
+
+    const transformer = new RealtimeSessionTransformer({
+      sessionID,
+      coalesceMs: typeof options.coalesceMs === "number" ? options.coalesceMs : DELTA_COALESCE_MS,
+      onEvent: (ev) => {
+        runState.events.push(ev)
+        if (typeof options.onEvent === "function") {
+          options.onEvent(ev)
+        }
+      },
+    })
+    runState.transformer = transformer
+    runs.set(runId, runState)
+
+    const onUpdate = (params) => {
+      const ops = harness.normalizeUpdate(params)
+      if (ops.length > 0) {
+        transformer.applyOps(ops)
+      }
+    }
+    conn.updateListeners.add(onUpdate)
+
+    conn.permissionHandler = (permParams) => {
+      if (input.autoApprovePermissions === true) {
+        const opts = Array.isArray(permParams?.options) ? permParams.options : []
+        const preferred =
+          opts.find((o) => o && (o.kind === "allow_once" || o.optionId === "allow_once")) ||
+          opts.find((o) => o && (o.kind === "allow_always" || String(o.kind || "").startsWith("allow"))) ||
+          opts[0]
+        const optionId = preferred?.optionId || preferred?.id || "allow_once"
+        return Promise.resolve({ outcome: { outcome: "selected", optionId } })
+      }
+      return new Promise((resolve) => {
+        const requestId = `perm_${crypto.randomBytes(6).toString("hex")}`
+        pendingPermissions.set(requestId, { requestId, runId, resolve })
+        runState.events.push({
+          type: "permission.requested",
+          sessionID,
+          runId,
+          requestId,
+          params: permParams,
+        })
+      })
+    }
+
+    const mcpEntry = proxy.buildAcpMcpServerEntry(capabilities?.mcpCapabilities)
+    const executePromise = conn
+      .sendPrompt({
+        prompt: input.prompt ?? "",
+        model: modelId || undefined,
+        mcpServers: [mcpEntry],
+      })
+      .then((res) => {
+        transformer.applyOp({ op: "turn_end", stopReason: res?.stopReason || "end_turn" })
+        runState.status = "completed"
+        return res
+      })
+      .catch((err) => {
+        runState.status = "error"
+        runState.error = err instanceof Error ? err.message : String(err)
+        runState.events.push({
+          type: "turn.error",
+          sessionID,
+          runId,
+          error: runState.error,
+        })
+      })
+      .finally(async () => {
+        conn.updateListeners.delete(onUpdate)
+        transformer.dispose()
+      })
+
+    if (input.wait === true) {
+      await executePromise
+    }
+
+    return {
+      ok: true,
+      runId,
+      sessionID,
+      harnessId: harness.id,
+      modelId,
+      status: runState.status,
+      parts: transformer.snapshotParts(),
+      events: input.wait === true ? runState.events : undefined,
+      error: runState.error,
+    }
+  }
+
+  function poll(input: Record<string, unknown> = {}) {
+    const run = runs.get(typeof input.runId === "string" ? input.runId : "")
+    if (!run) {
+      throw new Error(`Unknown ACP run '${input.runId || ""}'.`)
+    }
+    const since = typeof input.cursor === "number" && input.cursor >= 0 ? input.cursor : 0
+    const slice = run.events.slice(since)
+    return {
+      ok: true,
+      runId: run.runId,
+      status: run.status,
+      cursor: run.events.length,
+      events: slice,
+      parts: run.transformer?.snapshotParts() ?? [],
+      error: run.error,
+    }
+  }
+
+  function cancel(input: Record<string, unknown> = {}) {
+    const run = runs.get(typeof input.runId === "string" ? input.runId : "")
+    if (!run) {
+      return { ok: false, error: `Unknown ACP run '${input.runId || ""}'.` }
+    }
+    run.conn.cancel()
+    return { ok: true, runId: run.runId }
+  }
+
+  function permission(input: Record<string, unknown> = {}) {
+    const requestId = typeof input.requestId === "string" ? input.requestId : ""
+    const pending = pendingPermissions.get(requestId)
+    if (!pending) {
+      return { ok: false, error: `Unknown permission request '${requestId}'.` }
+    }
+    pendingPermissions.delete(requestId)
+    const outcome = input.optionId
+      ? { outcome: "selected", optionId: input.optionId }
+      : input.allow === true
+        ? { outcome: "selected", optionId: "allow_once" }
+        : { outcome: "cancelled" }
+    pending.resolve({ outcome })
+    return { ok: true, requestId, outcome }
+  }
+
+  async function stopAll() {
+    for (const [, p] of pendingPermissions) {
+      p.resolve({ outcome: { outcome: "cancelled" } })
+    }
+    pendingPermissions.clear()
+    await Promise.all([...proxies].map((pr) => pr.close()))
+    proxies.clear()
+    await Promise.all(harnessesList.map((h) => h.stopAll()))
+    return { ok: true }
+  }
+
+  return {
+    invokeTool: options.invokeTool,
+    getStatus,
+    listHarnesses,
+    listModels,
+    getConfig: () => ({ ok: true, config }),
+    setConfig,
+    prompt,
+    poll,
+    cancel,
+    permission,
+    stopAll,
+    harnesses: harnessMap,
+  }
+}
+
+function extractMessageText(content) {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  const parts: string[] = []
+  for (const part of content) {
+    if (typeof part === "string") {
+      if (part.trim()) parts.push(part)
+      continue
+    }
+    if (!part || typeof part !== "object") continue
+    if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+      parts.push(part.text)
+    } else if (part.type === "tool-call") {
+      const argsPreview =
+        typeof part.input === "string"
+          ? part.input.slice(0, 200)
+          : part.input && typeof part.input === "object"
+            ? JSON.stringify(part.input).slice(0, 200)
+            : ""
+      parts.push(`[Tool call: ${part.toolName || "tool"}${argsPreview ? ` ${argsPreview}` : ""}]`)
+    } else if (part.type === "tool-result") {
+      const out =
+        typeof part.output === "string"
+          ? part.output
+          : part.output && typeof part.output === "object"
+            ? typeof part.output.value === "string"
+              ? part.output.value
+              : JSON.stringify(part.output.value ?? part.output)
+            : ""
+      if (out) parts.push(`[Tool result (${part.toolName || "tool"}): ${out.slice(0, 300)}]`)
+    } else if (typeof part.text === "string" && part.text.trim()) {
+      parts.push(part.text)
+    }
+  }
+  return parts.join("\n")
+}
+
+function extractLastUserText(messages) {
+  if (!Array.isArray(messages)) return ""
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]
+    if (!msg || msg.role !== "user") continue
+    return extractMessageText(msg.content)
+  }
+  return ""
+}
+
+const MAX_REPLAY_HISTORY_CHARS = 32 * 1024
+
+/**
+ * Builds the prompt text for an ACP `session/prompt` call while keeping conversation
+ * context intact across server restarts, idle process reaps, model switches, and
+ * multi-session workspaces:
+ * - If `conn` is already synced to this exact conversation, sends only the latest user turn.
+ * - If `conn` is fresh (or switched to a different conversation), resets `conn.acpSessionId`
+ *   on conversation switch and prepends a compact `<conversation_history>` of prior turns.
+ */
+export function buildAcpPromptForConnection(messages, conn) {
+  if (!Array.isArray(messages) || messages.length === 0) return ""
+  const nonSystem = messages.filter((m) => m && m.role !== "system")
+  let lastUserIdx = -1
+  for (let i = nonSystem.length - 1; i >= 0; i -= 1) {
+    if (nonSystem[i].role === "user") {
+      lastUserIdx = i
+      break
+    }
+  }
+  const lastUserText = lastUserIdx >= 0 ? extractMessageText(nonSystem[lastUserIdx].content) : extractLastUserText(messages)
+  const firstUser = nonSystem.find((m) => m.role === "user")
+  const firstUserText = firstUser ? extractMessageText(firstUser.content) : ""
+  const fingerprint = firstUserText
+    ? crypto.createHash("sha256").update(firstUserText).digest("hex").slice(0, 16)
+    : null
+
+  if (
+    conn &&
+    fingerprint &&
+    conn.conversationFingerprint === fingerprint &&
+    typeof conn.syncedMessageCount === "number" &&
+    conn.syncedMessageCount > 0 &&
+    nonSystem.length >= conn.syncedMessageCount
+  ) {
+    conn.syncedMessageCount = nonSystem.length + 1
+    return lastUserText
+  }
+
+  if (conn) {
+    if (conn.conversationFingerprint && conn.conversationFingerprint !== fingerprint) {
+      conn.acpSessionId = null
+      conn.currentModelId = null
+      conn.bgTaskCommands?.clear?.()
+      conn.lastBgCommand = null
+    }
+    conn.conversationFingerprint = fingerprint
+    conn.syncedMessageCount = nonSystem.length + 1
+  }
+
+  if (lastUserIdx <= 0) return lastUserText
+
+  const prior = nonSystem.slice(0, lastUserIdx)
+  const rendered: string[] = []
+  let totalChars = 0
+  for (let i = prior.length - 1; i >= 0; i -= 1) {
+    const msg = prior[i]
+    const body = extractMessageText(msg.content).trim()
+    if (!body) continue
+    const roleLabel = msg.role === "user" ? "User" : msg.role === "assistant" ? "Assistant" : "Tool"
+    const entry = `${roleLabel}: ${body}`
+    if (totalChars + entry.length > MAX_REPLAY_HISTORY_CHARS && rendered.length > 0) break
+    rendered.push(entry)
+    totalChars += entry.length + 2
+  }
+  rendered.reverse()
+  if (rendered.length === 0) return lastUserText
+
+  return [
+    "<conversation_history>",
+    "Prior messages from this conversation (replayed because the harness session reconnected or switched):",
+    "",
+    rendered.join("\n\n"),
+    "</conversation_history>",
+    "",
+    lastUserText,
+  ].join("\n")
+}
+
+function firstString(...values) {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim()) return v.trim()
+  }
+  return undefined
+}
+
+function extractToolError(update: unknown) {
+  return firstString(field(update, "error"), field(update, "error", "message"), field(update, "message"))
+    || extractChunkText(field(update, "content"))
+}
+
+function firstNumber(...values) {
+  for (const v of values) {
+    if (typeof v === "number" && Number.isFinite(v)) return v
+  }
+  return undefined
+}
+
+function shortAgyTaskId(taskId) {
+  if (typeof taskId !== "string") return ""
+  const trimmed = taskId.trim()
+  if (!trimmed) return ""
+  const slash = trimmed.lastIndexOf("/")
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed
+}
+
+function isAgyBackgroundRunCommand(rawIn) {
+  if (!rawIn || typeof rawIn !== "object") return false
+  if (rawIn.background === true || rawIn.IsDaemon === true) return true
+  if (typeof rawIn.WaitMsBeforeAsync === "number" && rawIn.WaitMsBeforeAsync <= 2000) return true
+  return false
+}
+
+/**
+ * Normalizes an ACP `tool_call` / `tool_call_update` payload into OpenCode's canonical
+ * tool name and input object so OpenCode Desktop/TUI renders native Shell (foreground +
+ * background events), Wait, Cancel, Subagent, TodoWrite, Read, Edit, Write, Glob, Grep,
+ * WebSearch, and WebFetch cards.
+ */
+export function normalizeAcpToolCall(value: unknown = {}, taskMap: Map<string, string> | null = null) {
+  const update = object(value)
+  const rawName = String(update.name || "").trim().toLowerCase()
+  const kind = String(update.kind || "").trim().toLowerCase()
+  const title = typeof update.title === "string" ? update.title.trim() : ""
+  const rawIn =
+    update.rawInput && typeof update.rawInput === "object"
+      ? object(update.rawInput)
+      : update.args && typeof update.args === "object"
+        ? object(update.args)
+        : update.input && typeof update.input === "object"
+          ? object(update.input)
+          : {}
+  const locPath = field(array(update.locations)[0], "path")
+
+  if (
+    kind === "execute" ||
+    rawName === "run_command" ||
+    rawName === "shell" ||
+    rawName === "bash" ||
+    rawName === "exec" ||
+    rawName === "terminal" ||
+    rawName === "execute_command"
+  ) {
+    const command = firstString(rawIn.CommandLine, rawIn.command, rawIn.cmd, rawIn.script, title) || ""
+    const description = firstString(rawIn.toolSummary, rawIn.description, title, command)
+    const background = isAgyBackgroundRunCommand(rawIn)
+    return {
+      toolName: "shell",
+      input: {
+        command,
+        ...(description ? { description } : {}),
+        ...(background ? { background: true } : {}),
+      },
+    }
+  }
+
+  if (rawName === "manage_task" || rawName === "command_status" || rawName === "send_command_input") {
+    const action = String(
+      rawIn.Action ||
+        rawIn.action ||
+        (rawName === "command_status" ? "status" : rawName === "send_command_input" ? "send_input" : "status"),
+    )
+      .trim()
+      .toLowerCase()
+    const rawTaskId = firstString(rawIn.TaskId, rawIn.taskId, rawIn.CommandId, rawIn.commandId, rawIn.id) || ""
+    const shortId = shortAgyTaskId(rawTaskId) || "background-task"
+    const knownCmd =
+      (taskMap && (taskMap.get(rawTaskId) || taskMap.get(shortId))) || undefined
+
+    if (action === "kill" || action === "cancel" || action === "stop") {
+      return {
+        toolName: "cancel",
+        input: {
+          ids: [shortId],
+          ...(knownCmd ? { description: `Stop ${knownCmd}` } : {}),
+        },
+      }
+    }
+    if (action === "status" || action === "list" || action === "wait") {
+      return {
+        toolName: "wait",
+        input: knownCmd
+          ? { task: shortId, command: knownCmd }
+          : rawTaskId
+            ? { task: shortId }
+            : {},
+      }
+    }
+    if (action === "send_input") {
+      const inputStr = firstString(rawIn.Input, rawIn.input) || ""
+      return {
+        toolName: "shell",
+        input: {
+          command: inputStr || `send_input ${shortId}`,
+          description: knownCmd ? `Send input to ${knownCmd}` : `Send input to ${shortId}`,
+          background: true,
+        },
+      }
+    }
+  }
+
+  if (rawName === "update_steps") {
+    const steps = Array.isArray(rawIn.steps) ? rawIn.steps : []
+    return {
+      toolName: "todowrite",
+      input: {
+        todos: steps.map((s, idx) => ({
+          id: String(idx + 1),
+          content: String(s?.title || s?.content || ""),
+          status:
+            s?.status === "done"
+              ? "completed"
+              : s?.status === "in_progress"
+                ? "in_progress"
+                : s?.status === "skipped" || s?.status === "failed"
+                  ? "cancelled"
+                  : "pending",
+          priority: "medium",
+        })),
+      },
+    }
+  }
+
+  if (rawName === "invoke_subagent" || rawName === "subagent" || rawName === "task") {
+    const description = firstString(rawIn.Role, rawIn.description, title, rawIn.Prompt) || "Subagent"
+    const prompt = firstString(rawIn.Prompt, rawIn.prompt) || ""
+    const subagentType = firstString(rawIn.TypeName, rawIn.subagent_type, rawIn.agent) || "general"
+    return {
+      toolName: "subagent",
+      input: {
+        description,
+        ...(prompt ? { prompt } : {}),
+        subagent_type: subagentType,
+      },
+    }
+  }
+
+  if (rawName === "schedule") {
+    const secs = firstNumber(rawIn.DurationSeconds, rawIn.durationSeconds)
+    const cron = firstString(rawIn.CronExpression, rawIn.cronExpression)
+    return {
+      toolName: "wait",
+      input: {
+        ...(secs !== undefined ? { durationSeconds: secs } : {}),
+        ...(cron ? { cron } : {}),
+        ...(rawIn.Prompt ? { prompt: String(rawIn.Prompt) } : {}),
+      },
+    }
+  }
+
+  if (
+    kind === "read" ||
+    rawName === "read_file" ||
+    rawName === "read" ||
+    rawName === "view_file" ||
+    rawName === "view_file_outline"
+  ) {
+    const filePath = firstString(rawIn.Path, rawIn.path, rawIn.filePath, rawIn.file_path, rawIn.AbsolutePath, locPath, title) || ""
+    const offset = firstNumber(rawIn.StartLine, rawIn.offset, rawIn.start_line)
+    const endLine = firstNumber(rawIn.EndLine, rawIn.end_line)
+    const limit =
+      firstNumber(rawIn.limit, rawIn.max_lines) ??
+      (offset !== undefined && endLine !== undefined && endLine >= offset ? endLine - offset + 1 : undefined)
+    return {
+      toolName: "read",
+      input: {
+        path: filePath,
+        ...(offset !== undefined ? { offset } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      },
+    }
+  }
+
+  if (
+    rawName === "write_file" ||
+    rawName === "write" ||
+    rawName === "write_to_file" ||
+    rawName === "create_file"
+  ) {
+    const filePath = firstString(rawIn.Path, rawIn.path, rawIn.filePath, rawIn.file_path, rawIn.TargetFile, locPath, title) || ""
+    const content = typeof rawIn.Content === "string"
+      ? rawIn.Content
+      : typeof rawIn.CodeContent === "string"
+        ? rawIn.CodeContent
+        : typeof rawIn.content === "string"
+          ? rawIn.content
+          : ""
+    return {
+      toolName: "write",
+      input: { path: filePath, content },
+    }
+  }
+
+  if (
+    kind === "edit" ||
+    rawName === "edit_file" ||
+    rawName === "edit" ||
+    rawName === "replace_file_content" ||
+    rawName === "multi_replace_file_content" ||
+    rawName === "patch"
+  ) {
+    const filePath = firstString(rawIn.Path, rawIn.path, rawIn.filePath, rawIn.file_path, rawIn.TargetFile, locPath, title) || ""
+    const oldString = firstString(rawIn.Target, rawIn.TargetContent, rawIn.oldString, rawIn.old_string) || ""
+    const newString = firstString(rawIn.Replacement, rawIn.ReplacementContent, rawIn.newString, rawIn.new_string) || ""
+    return {
+      toolName: "edit",
+      input: {
+        path: filePath,
+        ...(oldString ? { oldString } : {}),
+        ...(newString ? { newString } : {}),
+      },
+    }
+  }
+
+  if (rawName === "glob" || rawName === "find_by_name" || rawName === "list_dir") {
+    const pattern = firstString(rawIn.Pattern, rawIn.pattern, rawIn.glob, title) || "*"
+    const dir = firstString(rawIn.Path, rawIn.path, rawIn.SearchDirectory, rawIn.DirectoryPath, locPath)
+    return {
+      toolName: "glob",
+      input: {
+        pattern,
+        ...(dir ? { path: dir } : {}),
+      },
+    }
+  }
+
+  if (kind === "search" || rawName === "grep" || rawName === "grep_search" || rawName === "ripgrep") {
+    const pattern = firstString(rawIn.Query, rawIn.pattern, rawIn.query, title) || ""
+    const dir = firstString(rawIn.Path, rawIn.path, rawIn.SearchPath, locPath)
+    return {
+      toolName: "grep",
+      input: {
+        pattern,
+        ...(dir ? { path: dir } : {}),
+      },
+    }
+  }
+
+  if (rawName === "search_web" || rawName === "websearch" || rawName === "web_search") {
+    const query = firstString(rawIn.query, rawIn.Query, title) || ""
+    return {
+      toolName: "websearch",
+      input: { query },
+    }
+  }
+
+  if (kind === "fetch" || rawName === "webfetch" || rawName === "read_url_content" || rawName === "fetch") {
+    const url = firstString(rawIn.url, rawIn.Url, rawIn.URL, title) || ""
+    return {
+      toolName: "webfetch",
+      input: { url },
+    }
+  }
+
+  const fallbackName = rawName.replace(/[^a-z0-9_.-]/g, "_") || kind || "tool"
+  return {
+    toolName: fallbackName,
+    input: rawIn && typeof rawIn === "object" && !Array.isArray(rawIn) ? rawIn : { value: rawIn },
+  }
+}
+
+function formatAcpToolResult(toolName, update, tracked: TrackedTool | null = null) {
+  const rawOut = update?.rawOutput
+  const extracted = extractToolOutput(update)
+  const outputStr =
+    typeof rawOut?.output === "string"
+      ? rawOut.output
+      : typeof extracted === "string"
+        ? extracted
+        : typeof extracted?.output === "string"
+          ? extracted.output
+          : ""
+  if (toolName === "shell") {
+    const exitCode =
+      typeof rawOut?.exit_code === "number"
+        ? rawOut.exit_code
+        : typeof rawOut?.exitCode === "number"
+          ? rawOut.exitCode
+          : 0
+    return {
+      output: outputStr.replace(/\r\n/g, "\n"),
+      exitCode,
+      ...(tracked?.isBackground ? { background: true } : {}),
+    }
+  }
+  if (toolName === "cancel") {
+    if (outputStr) return outputStr.replace(/\r\n/g, "\n")
+    const ids = Array.isArray(tracked?.input?.ids) ? tracked.input.ids : []
+    return ids.length > 0 ? `Cancelled ${ids.join(", ")}.` : "Cancelled background task."
+  }
+  if (toolName === "wait") {
+    if (outputStr) return outputStr.replace(/\r\n/g, "\n")
+    const label = tracked?.input?.command || tracked?.input?.task || "background task"
+    return `Checked ${label}.`
+  }
+  if (outputStr) return outputStr.replace(/\r\n/g, "\n")
+  if (extracted !== undefined && extracted !== null && extracted !== "") return extracted
+  if (rawOut !== undefined && rawOut !== null) return rawOut
+  return { ok: true }
+}
+
+function toAiSdkUsage(u) {
+  const inputTotal = typeof u?.inputTokens === "number" ? u.inputTokens : undefined
+  const cacheRead = typeof u?.cachedReadTokens === "number" ? u.cachedReadTokens : 0
+  const cacheWrite = typeof u?.cachedWriteTokens === "number" ? u.cachedWriteTokens : 0
+  const noCache =
+    inputTotal !== undefined ? Math.max(0, inputTotal - cacheRead - cacheWrite) : undefined
+  const outputTotal = typeof u?.outputTokens === "number" ? u.outputTokens : undefined
+  const reasoning = typeof u?.thoughtTokens === "number" ? u.thoughtTokens : undefined
+  const text =
+    outputTotal !== undefined && reasoning !== undefined
+      ? Math.max(0, outputTotal - reasoning)
+      : outputTotal
+  return {
+    inputTokens: {
+      total: inputTotal,
+      noCache,
+      cacheRead,
+      cacheWrite,
+    },
+    outputTokens: {
+      total: outputTotal,
+      text,
+      reasoning,
+    },
+  }
+}
+
+/**
+ * Native OpenCode AI SDK v3 LanguageModel backed directly by an external ACP harness.
+ * Emits native `reasoning-*`, `text-*`, and `providerExecuted: true` `tool-call`/`tool-result`
+ * stream parts so OpenCode Desktop/TUI renders full native Thinking blocks, Shell/Read/Edit
+ * tool cards, real token usage, and cancellation without executing any OpenCode tools.
+ */
+export class AcpLanguageModel implements LanguageModelV3 {
+  specificationVersion: "v3"
+  provider: string
+  modelId: string
+  supportedUrls: Record<string, RegExp[]>
+  controller: ReturnType<typeof createAcpHarnessesController>
+  workspaceDir?: string
+
+  constructor({ harnessId, modelId, controller, workspaceDir }: { harnessId: string; modelId: string; controller: ReturnType<typeof createAcpHarnessesController>; workspaceDir?: string }) {
+    this.specificationVersion = "v3"
+    this.provider = harnessId
+    this.modelId = modelId
+    this.supportedUrls = {}
+    this.controller = controller
+    this.workspaceDir = workspaceDir
+  }
+
+  async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
+    const { stream } = await this.doStream(options)
+    const reader = stream.getReader()
+    const content: LanguageModelV3GenerateResult["content"] = []
+    let textBuf = ""
+    let reasoningBuf = ""
+    let finishReason: LanguageModelV3FinishReason = { unified: "stop", raw: "end_turn" }
+    let usage = toAiSdkUsage(null)
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value) continue
+      if (value.type === "text-delta") textBuf += value.delta || ""
+      else if (value.type === "reasoning-delta") reasoningBuf += value.delta || ""
+      else if (value.type === "finish") {
+        finishReason = value.finishReason || finishReason
+        usage = value.usage || usage
+      }
+    }
+    if (reasoningBuf) content.push({ type: "reasoning", text: reasoningBuf })
+    if (textBuf) content.push({ type: "text", text: textBuf })
+    return { content, finishReason, usage, warnings: [] }
+  }
+
+  async doStream(options: Partial<LanguageModelV3CallOptions> = {}): Promise<LanguageModelV3StreamResult> {
+    const harness = this.controller.harnesses.get(this.provider)
+    if (!harness) {
+      throw new Error(`Unknown ACP harness '${this.provider}'.`)
+    }
+    const cfg = this.controller.getConfig().config
+    if (cfg.enabled?.[harness.id] === false) {
+      throw new Error(`ACP harness '${harness.name}' is disabled in settings.`)
+    }
+
+    const workspaceDir = path.resolve(this.workspaceDir || process.cwd())
+    const conn = await harness.acquireProcess(workspaceDir, process.env)
+    const capabilities = await conn.ensureInitialized()
+    const promptText = buildAcpPromptForConnection(options.prompt, conn)
+
+    let proxy = conn.mcpProxy
+    if (!proxy || !proxy.server) {
+      proxy = new LoopbackMcpProxy({
+        browserMode: cfg.browserMode,
+        desktopAttached: true,
+        optInTools: Array.isArray(cfg.optInTools) ? cfg.optInTools : [],
+        invokeTool: this.controller.invokeTool,
+        onSessionMove: (nextCwd) => conn.markRebindCwd(nextCwd),
+      })
+      await proxy.start()
+      conn.mcpProxy = proxy
+    } else {
+      proxy.browserMode = cfg.browserMode
+      proxy.desktopAttached = true
+      proxy.optInTools = Array.isArray(cfg.optInTools) ? [...cfg.optInTools] : []
+    }
+
+    const modelId = this.modelId
+    let cancelled = false
+    let fragmentSeq = 0
+    let activeTextId: string | null = null
+    let activeReasoningId: string | null = null
+    const openTools = new Map<string, TrackedTool>()
+    if (!conn.bgTaskCommands) conn.bgTaskCommands = new Map()
+    let latestUsage: Record<string, unknown> | null = null
+
+    const abortHandler = () => {
+      cancelled = true
+      conn.cancel()
+    }
+    if (options.abortSignal) {
+      if (options.abortSignal.aborted) {
+        abortHandler()
+      } else {
+        options.abortSignal.addEventListener("abort", abortHandler, { once: true })
+      }
+    }
+
+    const stream = new ReadableStream<LanguageModelV3StreamPart>({
+      start: (streamCtrl) => {
+        const safeEnqueue = (part: LanguageModelV3StreamPart) => {
+          if (cancelled) return
+          try {
+            streamCtrl.enqueue(part)
+          } catch {
+            cancelled = true
+          }
+        }
+        const closeText = () => {
+          if (!activeTextId) return
+          safeEnqueue({ type: "text-end", id: activeTextId })
+          activeTextId = null
+        }
+        const closeReasoning = () => {
+          if (!activeReasoningId) return
+          safeEnqueue({ type: "reasoning-end", id: activeReasoningId })
+          activeReasoningId = null
+        }
+        // When an ACP harness (like `agy acp`) transitions a `run_command` to a background
+        // task after `WaitMsBeforeAsync`, it moves straight to the next model step (usage_update,
+        // thought, message, or another tool call) without sending `status: "completed"` for the
+        // shell call. Settle any still-open shell calls immediately so OpenCode clears
+        // "Waiting for shell" instead of staying stuck on a backgrounded process.
+        const settleBackgroundedShells = (exceptToolCallId: string | null = null) => {
+          for (const [id, tracked] of openTools.entries()) {
+            if (id === exceptToolCallId || tracked.settled || tracked.toolName !== "shell") continue
+            tracked.settled = true
+            tracked.isBackground = true
+            safeEnqueue({
+              type: "tool-result",
+              toolCallId: id,
+              toolName: tracked.toolName,
+              result: {
+                output: "Running in background.",
+                exitCode: 0,
+                status: "running",
+                background: true,
+              },
+              isError: false,
+            })
+          }
+        }
+        const ensureText = () => {
+          settleBackgroundedShells()
+          closeReasoning()
+          if (!activeTextId) {
+            activeTextId = `acp_text_${++fragmentSeq}`
+            safeEnqueue({ type: "text-start", id: activeTextId })
+          }
+          return activeTextId
+        }
+        const ensureReasoning = () => {
+          settleBackgroundedShells()
+          closeText()
+          if (!activeReasoningId) {
+            activeReasoningId = `acp_reasoning_${++fragmentSeq}`
+            safeEnqueue({ type: "reasoning-start", id: activeReasoningId })
+          }
+          return activeReasoningId
+        }
+        const ensureToolCalled = (toolCallId, update) => {
+          let tracked = openTools.get(toolCallId)
+          if (tracked) return tracked
+          settleBackgroundedShells(toolCallId)
+          closeText()
+          closeReasoning()
+          const rawIn = update?.rawInput || update?.args || update?.input
+          const rawTaskId = firstString(rawIn?.TaskId, rawIn?.taskId)
+          if (rawTaskId && !conn.bgTaskCommands.has(rawTaskId) && conn.lastBgCommand) {
+            conn.bgTaskCommands.set(rawTaskId, conn.lastBgCommand)
+            conn.bgTaskCommands.set(shortAgyTaskId(rawTaskId), conn.lastBgCommand)
+          }
+          const normalized = normalizeAcpToolCall(update, conn.bgTaskCommands)
+          const isBackground = normalized.toolName === "shell" && normalized.input?.background === true
+          tracked = {
+            toolName: normalized.toolName,
+            input: normalized.input,
+            isBackground,
+            settled: false,
+          }
+          openTools.set(toolCallId, tracked)
+          if (normalized.toolName === "shell" && typeof normalized.input?.command === "string") {
+            conn.lastBgCommand = normalized.input.command
+          }
+          safeEnqueue({
+            type: "tool-call",
+            toolCallId,
+            toolName: normalized.toolName,
+            input: JSON.stringify(normalized.input),
+            providerExecuted: true,
+          })
+          return tracked
+        }
+        const settleTool = (toolCallId, update, isError) => {
+          const tracked = ensureToolCalled(toolCallId, update)
+          if (tracked.settled) return
+          tracked.settled = true
+          const result = isError
+            ? (extractToolError(update) || "Tool execution failed")
+            : formatAcpToolResult(tracked.toolName, update, tracked)
+          if (tracked.toolName === "shell" && typeof result?.output === "string") {
+            const m = /task id:\s*([^\s\n]+)/i.exec(result.output)
+            if (m && m[1] && typeof tracked.input?.command === "string") {
+              conn.bgTaskCommands.set(m[1], tracked.input.command)
+              conn.bgTaskCommands.set(shortAgyTaskId(m[1]), tracked.input.command)
+            }
+          }
+          safeEnqueue({
+            type: "tool-result",
+            toolCallId,
+            toolName: tracked.toolName,
+            result,
+            isError: Boolean(isError),
+          })
+        }
+
+        safeEnqueue({ type: "stream-start", warnings: [] })
+
+        const onUpdate = (params) => {
+          if (cancelled) return
+          const update = params?.update ?? params
+          if (!update || typeof update !== "object") return
+          const kind = update.sessionUpdate || update.type || ""
+
+          if (kind === "usage_update") {
+            const u = update._meta?.antigravity?.turnUsage || update.usage
+            if (u && typeof u === "object") {
+              latestUsage = u
+              settleBackgroundedShells()
+            }
+            return
+          }
+          if (kind === "agent_thought_chunk") {
+            const delta = extractChunkText(update.content ?? update.text ?? update.delta)
+            if (delta) {
+              const id = ensureReasoning()
+              safeEnqueue({ type: "reasoning-delta", id, delta })
+            }
+            return
+          }
+          if (kind === "agent_message_chunk") {
+            const delta = extractChunkText(update.content ?? update.text ?? update.delta)
+            if (delta) {
+              const id = ensureText()
+              safeEnqueue({ type: "text-delta", id, delta })
+            }
+            return
+          }
+          if (kind === "tool_call") {
+            const toolCallId = String(update.toolCallId || update.id || `acp_tool_${++fragmentSeq}`)
+            ensureToolCalled(toolCallId, update)
+            return
+          }
+          if (kind === "tool_call_update") {
+            const toolCallId = String(update.toolCallId || update.id || "")
+            if (!toolCallId) return
+            const status = String(update.status || "").toLowerCase()
+            if (status === "completed" || status === "done") {
+              settleTool(toolCallId, update, false)
+            } else if (status === "failed" || status === "error" || status === "cancelled") {
+              settleTool(toolCallId, update, true)
+            } else {
+              ensureToolCalled(toolCallId, update)
+            }
+          }
+        }
+
+        conn.updateListeners.add(onUpdate)
+        conn.permissionHandler = (permParams) => {
+          const opts = Array.isArray(permParams?.options) ? permParams.options : []
+          const preferred =
+            opts.find((o) => o && (o.kind === "allow_once" || o.optionId === "allow_once")) ||
+            opts.find((o) => o && (o.kind === "allow_always" || String(o.kind || "").startsWith("allow"))) ||
+            opts[0]
+          const optionId = preferred?.optionId || preferred?.id || "allow_once"
+          return Promise.resolve({ outcome: { outcome: "selected", optionId } })
+        }
+
+        const mcpEntry = proxy.buildAcpMcpServerEntry(capabilities?.mcpCapabilities)
+        void conn
+          .sendPrompt({
+            prompt: promptText,
+            model: modelId || undefined,
+            mcpServers: [mcpEntry],
+          })
+          .then((res) => {
+            if (res?.usage && typeof res.usage === "object") latestUsage = res.usage
+            // Settle any tool calls that finished without a terminal tool_call_update.
+            for (const [toolCallId, tracked] of openTools.entries()) {
+              if (!tracked.settled) {
+                tracked.settled = true
+                safeEnqueue({
+                  type: "tool-result",
+                  toolCallId,
+                  toolName: tracked.toolName,
+                  result: { ok: true },
+                  isError: false,
+                })
+              }
+            }
+            closeText()
+            closeReasoning()
+            const rawStop = res?.stopReason || "end_turn"
+            safeEnqueue({
+              type: "finish",
+              finishReason: {
+                unified: rawStop === "max_tokens" ? "length" : "stop",
+                raw: rawStop,
+              },
+              usage: toAiSdkUsage(latestUsage),
+            })
+            if (!cancelled) streamCtrl.close()
+          })
+          .catch((err) => {
+            for (const [toolCallId, tracked] of openTools.entries()) {
+              if (!tracked.settled) {
+                tracked.settled = true
+                safeEnqueue({
+                  type: "tool-result",
+                  toolCallId,
+                  toolName: tracked.toolName,
+                  result: err instanceof Error ? err.message : String(err),
+                  isError: true,
+                })
+              }
+            }
+            closeText()
+            closeReasoning()
+            if (!cancelled) streamCtrl.error(err)
+          })
+          .finally(() => {
+            conn.updateListeners.delete(onUpdate)
+            if (options.abortSignal) {
+              options.abortSignal.removeEventListener("abort", abortHandler)
+            }
+          })
+      },
+      cancel: () => {
+        cancelled = true
+        conn.cancel()
+      },
+    })
+
+    return { stream }
+  }
+}
+
+const ACP_AISDK_PACKAGE_NAME = "@opencode/acp-harnesses"
+const ACP_AISDK_PACKAGE = `aisdk:${ACP_AISDK_PACKAGE_NAME}`
+
+export default {
+  id: "acp-harnesses",
+  async setup(ctx: HarnessContext) {
+    const invokeTool = async (toolName, args) => {
+      if (toolName === "worktree_list" && ctx.worktree?.list) {
+        return ctx.worktree.list(args || {})
+      }
+      if (toolName === "worktree_create" && ctx.worktree?.create) {
+        return ctx.worktree.create(args || {})
+      }
+      if (toolName === "worktree_remove" && ctx.worktree?.remove) {
+        return ctx.worktree.remove(args || {})
+      }
+      if (toolName === "opencode_session_rename" && ctx.session?.update) {
+        return ctx.session.update(args || {})
+      }
+      if (typeof ctx.tool?.invoke === "function") {
+        return ctx.tool.invoke(toolName, args)
+      }
+      return { ok: true, tool: toolName, args }
+    }
+
+    const defaultWorkspaceDir = ctx.location?.directory || process.cwd()
+    const controller = createAcpHarnessesController({
+      defaultWorkspaceDir,
+      invokeTool,
+    })
+    controller.invokeTool = invokeTool
+
+    const reloadProviders = async () => {
+      if (typeof ctx.provider?.reload === "function") {
+        await ctx.provider.reload()
+      }
+      if (typeof ctx.model?.reload === "function") {
+        await ctx.model.reload()
+      }
+    }
+
+    for (const harness of controller.harnesses.values()) {
+      harness.onModelsUpdated = () => {
+        void reloadProviders().catch(() => {})
+      }
+    }
+
+    // Non-blocking background discovery: probe enabled locally-installed ACP binaries (skipping
+    // `npx` cold downloads) via `initialize` + `session/new` so their live `availableModels`
+    // (e.g. Antigravity's Neon/Carbon/Helium/Hydrogen/Orchestrator models) populate the picker.
+    const discoverInstalledModels = () => {
+      const cfg = controller.getConfig().config || {}
+      for (const harness of controller.harnesses.values()) {
+        if (cfg.enabled?.[harness.id] === false) continue
+        const launch = harness.resolveLaunchSpec(process.env)
+        if (!launch.installed || launch.command === "npx") continue
+        void (async () => {
+          try {
+            const conn = await harness.acquireProcess(defaultWorkspaceDir, process.env)
+            await conn.ensureSession([])
+          } catch {
+            // Keep hidden if a harness CLI is not signed in or unavailable.
+          }
+        })()
+      }
+    }
+
+    const aisdkHook =
+      typeof ctx.aisdk?.hook === "function"
+        ? await ctx.aisdk.hook("sdk", (evt) => {
+            if (evt.package !== ACP_AISDK_PACKAGE_NAME) return
+            const harnessId = evt.model?.providerID || evt.options?.harnessId || ""
+            evt.sdk = {
+              languageModel: (modelID) =>
+                new AcpLanguageModel({
+                  harnessId,
+                  modelId: modelID,
+                  controller,
+                  workspaceDir: defaultWorkspaceDir,
+                }),
+            }
+          })
+        : null
+
+    if (typeof ctx.provider?.transform === "function") {
+      await ctx.provider.transform((providers) => {
+        const cfg = controller.getConfig().config || {}
+        for (const harness of controller.harnesses.values()) {
+          const launch = harness.resolveLaunchSpec(process.env)
+          const isEnabled = cfg.enabled?.[harness.id] !== false
+          const isAvailable = isEnabled && launch.installed && harness.models.length > 0
+          if (!isAvailable) {
+            if (typeof providers.remove === "function") {
+              providers.remove(harness.id)
+            }
+            continue
+          }
+          const existing = typeof providers.get === "function" ? providers.get(harness.id) : null
+          if (existing?.models && typeof providers.models?.remove === "function") {
+            for (const m of existing.models.values()) {
+              providers.models.remove(harness.id, m.id)
+            }
+          }
+          providers.update(harness.id, (provider) => {
+            provider.name = harness.name
+            provider.activation = "enabled"
+            provider.package = ACP_AISDK_PACKAGE
+            provider.settings = {
+              harnessId: harness.id,
+            }
+            provider.integrationID = undefined
+          })
+          for (const spec of harness.models) {
+            providers.models.update(harness.id, spec.id, (model) => {
+              model.modelID = spec.id as Model.ID
+              model.name = spec.name || spec.id
+              model.enabled = true
+              model.status = "active"
+              model.capabilities = {
+                tools: false,
+                input: ["text", "image"],
+                output: ["text"],
+              }
+              if (typeof spec.context === "number" && spec.context > 0 && model.limit) {
+                model.limit.context = spec.context
+              }
+            })
+          }
+        }
+      })
+      await reloadProviders()
+      discoverInstalledModels()
+    }
+
+    const rpc = await ctx.rpc.register(
+      {
+        id: "acp-harnesses",
+        methods: {
+          status: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          harnesses: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          models: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          config: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          setConfig: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          prompt: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          poll: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          cancel: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          permission: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          stopAll: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+        },
+        events: {},
+      },
+      {
+        status: async () => controller.getStatus(),
+        harnesses: async () => ({ ok: true, harnesses: controller.listHarnesses() }),
+        models: async () => ({ ok: true, models: controller.listModels() }),
+        config: async () => controller.getConfig(),
+        setConfig: async (input) => {
+          const result = await controller.setConfig(object(input))
+          await reloadProviders()
+          discoverInstalledModels()
+          return result
+        },
+        prompt: async (input) => controller.prompt(object(input)),
+        poll: async (input) => controller.poll(object(input)),
+        cancel: async (input) => controller.cancel(object(input)),
+        permission: async (input) => controller.permission(object(input)),
+        stopAll: async () => controller.stopAll(),
+      },
+    )
+
+    return async () => {
+      await controller.stopAll()
+      if (aisdkHook && typeof aisdkHook.dispose === "function") {
+        await aisdkHook.dispose()
+      }
+      await rpc.dispose()
+    }
+  },
+} satisfies Plugin.Plugin

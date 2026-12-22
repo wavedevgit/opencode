@@ -177,20 +177,29 @@ pub fn blocking(s: &App, session: &str) -> Vec<String> {
     reply.parts.iter().filter_map(blocking_part).map(|(id, _)| id.to_owned()).collect()
 }
 
+fn is_external_acp_provider(provider: &str) -> bool {
+    matches!(provider, "agy" | "claude-code" | "cursor" | "kiro" | "junie")
+}
+
 fn blocking_step<'a>(s: &'a App, session: &str) -> Option<(&'a str, &'a Assistant)> {
     if s.root_of(session) != session || !s.session_executing(session) {
         return None;
     }
     let t = rune::Tracked::untracked(&s.transcripts).get(session)?;
     let revert = session_view::TimelineHost::session_revert(s, session);
-    session_view::run_state::current_step(t, revert).filter(|(_, a)| a.retry().is_none())
+    session_view::run_state::current_step(t, revert).filter(|(_, a)| {
+        a.retry().is_none()
+            && !a.model.as_ref().is_some_and(|m| is_external_acp_provider(&m.provider))
+    })
 }
 
 fn blocking_part(p: &Part) -> Option<(&str, Option<i64>)> {
     let Part::Tool(t) = p else { return None };
+    let sum = t.payload.summary();
     (t.status == ToolStatus::Running
-        && (t.name == "shell" || (t.name == "execute" && t.payload.summary().meta_background == Some(true))))
-        .then(|| (&*t.id, t.payload.summary().ran()))
+        && ((t.name == "shell" && sum.input.input_background != Some(true))
+            || (t.name == "execute" && sum.meta_background == Some(true))))
+        .then(|| (&*t.id, sum.ran()))
 }
 
 fn last_blocking<'a>(s: &'a App, session: &str) -> Option<Blocking<'a>> {

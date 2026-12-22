@@ -290,6 +290,12 @@ mod native {
             let save_state = rune::Tracked::untracked(&self.window).placement_save.get();
             let latest = save_state.latest().map(|f| self.persistable_frame(f));
             let pending = save_state.pending().map(|f| self.persistable_frame(f));
+            if rune::Tracked::untracked(&self.window).is_file() {
+                life(&id, life::LifeEvent::Closing { keep: false });
+                life(&id, life::LifeEvent::Closed);
+                self.run_placement_save(PlacementSaveEvent::Close, None);
+                return;
+            }
             if rune::Tracked::untracked(&self.window).is_settings() {
                 life(&id, life::LifeEvent::Closing { keep: true });
                 life(&id, life::LifeEvent::Closed);
@@ -361,10 +367,14 @@ mod native {
             // preview's rows and cancel placement persistence (while leaving `OPEN` intact so
             // `quit_saved` still completes the quit flush) so next-launch orphan recovery never
             // archives a ghost window.
-            if !rune::Tracked::untracked(&self.window).is_settings()
+            if !rune::Tracked::untracked(&self.window).is_aux()
                 && is_torn(&id, rune::Tracked::untracked(&self.window).life)
             {
                 store::forget(&id);
+                self.run_placement_save(PlacementSaveEvent::Close, None);
+                return;
+            }
+            if rune::Tracked::untracked(&self.window).is_file() {
                 self.run_placement_save(PlacementSaveEvent::Close, None);
                 return;
             }
@@ -391,7 +401,7 @@ mod native {
                 return;
             }
             let win = rune::Tracked::untracked(&self.window);
-            if win.is_settings() || is_torn(&win.id, win.life) {
+            if win.is_aux() || is_torn(&win.id, win.life) {
                 return;
             }
             let mut ids = saved_ids();

@@ -273,6 +273,21 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn install_ponytail_skill(&mut self, _tx: &mut Tx) {}
     fn recheck_ponytail_server(&mut self, _server: &ServerKey, _tx: &mut Tx) {}
     fn install_ponytail_server(&mut self, _server: &ServerKey, _tx: &mut Tx) {}
+    fn acp_harnesses_state(&self, _server: &ServerKey) -> crate::pages::acp_harnesses::AcpHarnessesState {
+        crate::pages::acp_harnesses::AcpHarnessesState::default()
+    }
+    fn acp_harnesses_revision(&self) -> u64 {
+        0
+    }
+    fn refresh_acp_harnesses(&mut self, _server: &ServerKey) {}
+    fn set_acp_harness_enabled(&mut self, _server: &ServerKey, _harness_id: &str, _enabled: bool, _tx: &mut Tx) {}
+    fn set_acp_browser_mode(
+        &mut self,
+        _server: &ServerKey,
+        _mode: crate::pages::acp_harnesses::AcpBrowserMode,
+        _tx: &mut Tx,
+    ) {
+    }
     fn usage_snapshot(&self, _server: &ServerKey) -> crate::pages::usage::UsageSnapshot {
         crate::pages::usage::UsageSnapshot::default()
     }

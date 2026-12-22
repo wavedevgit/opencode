@@ -218,6 +218,26 @@ impl SettingsHost for App {
     fn install_ponytail_server(&mut self, server: &ServerKey, tx: &mut Tx) {
         crate::dialogs::enhancements::servers::install_ponytail_one(self, server, tx);
     }
+    fn acp_harnesses_state(&self, server: &ServerKey) -> pages::acp_harnesses::AcpHarnessesState {
+        crate::dialogs::enhancements::acp_harnesses::state(self, server)
+    }
+    fn acp_harnesses_revision(&self) -> u64 {
+        crate::dialogs::enhancements::acp_harnesses::revision(self)
+    }
+    fn refresh_acp_harnesses(&mut self, server: &ServerKey) {
+        crate::dialogs::enhancements::acp_harnesses::refresh_one(self, server);
+    }
+    fn set_acp_harness_enabled(&mut self, server: &ServerKey, harness_id: &str, enabled: bool, tx: &mut Tx) {
+        crate::dialogs::enhancements::acp_harnesses::set_enabled(self, server, harness_id, enabled, tx);
+    }
+    fn set_acp_browser_mode(
+        &mut self,
+        server: &ServerKey,
+        mode: pages::acp_harnesses::AcpBrowserMode,
+        tx: &mut Tx,
+    ) {
+        crate::dialogs::enhancements::acp_harnesses::set_browser_mode(self, server, mode, tx);
+    }
     fn usage_snapshot(&self, server: &ServerKey) -> pages::usage::UsageSnapshot {
         crate::dialogs::usage::snapshot(self, server)
     }

@@ -452,6 +452,25 @@
         "typescript": "catalog:",
       },
     },
+    "packages/plugins/acp-harnesses": {
+      "name": "@opencode/plugin-acp-harnesses",
+      "devDependencies": {
+        "@ai-sdk/provider": "3.0.19",
+        "@opencode/plugin": "workspace:*",
+        "@tsconfig/bun": "catalog:",
+        "@types/bun": "catalog:",
+        "@typescript/native": "catalog:",
+      },
+    },
+    "packages/plugins/auto-resume": {
+      "name": "@opencode/plugin-auto-resume",
+      "devDependencies": {
+        "@opencode/plugin": "workspace:*",
+        "@tsconfig/bun": "catalog:",
+        "@types/bun": "catalog:",
+        "@typescript/native": "catalog:",
+      },
+    },
     "packages/plugins/cloudflare-artifacts": {
       "name": "@opencode/plugin-cloudflare-artifacts",
       "version": "2.6.3",
@@ -498,6 +517,24 @@
       },
       "peerDependencies": {
         "@opencode/plugin": "^2.0.27 || ^0.0.0-dev",
+      },
+    },
+    "packages/plugins/sftp": {
+      "name": "@opencode/plugin-sftp",
+      "devDependencies": {
+        "@opencode/plugin": "workspace:*",
+        "@tsconfig/bun": "catalog:",
+        "@types/bun": "catalog:",
+        "@typescript/native": "catalog:",
+      },
+    },
+    "packages/plugins/usage": {
+      "name": "@opencode/plugin-enhanced-usage",
+      "devDependencies": {
+        "@opencode/plugin": "workspace:*",
+        "@tsconfig/bun": "catalog:",
+        "@types/bun": "catalog:",
+        "@typescript/native": "catalog:",
       },
     },
     "packages/plugins/vercel-artifacts": {
@@ -1517,13 +1554,21 @@
 
     "@opencode/plugin": ["@opencode/plugin@workspace:packages/plugin"],
 
+    "@opencode/plugin-acp-harnesses": ["@opencode/plugin-acp-harnesses@workspace:packages/plugins/acp-harnesses"],
+
+    "@opencode/plugin-auto-resume": ["@opencode/plugin-auto-resume@workspace:packages/plugins/auto-resume"],
+
     "@opencode/plugin-browser": ["@opencode/plugin-browser@workspace:packages/plugin-browser"],
 
     "@opencode/plugin-cloudflare-artifacts": ["@opencode/plugin-cloudflare-artifacts@workspace:packages/plugins/cloudflare-artifacts"],
 
+    "@opencode/plugin-enhanced-usage": ["@opencode/plugin-enhanced-usage@workspace:packages/plugins/usage"],
+
     "@opencode/plugin-figma": ["@opencode/plugin-figma@workspace:packages/plugins/figma"],
 
     "@opencode/plugin-s3-artifacts": ["@opencode/plugin-s3-artifacts@workspace:packages/plugins/s3-artifacts"],
+
+    "@opencode/plugin-sftp": ["@opencode/plugin-sftp@workspace:packages/plugins/sftp"],
 
     "@opencode/plugin-vercel-artifacts": ["@opencode/plugin-vercel-artifacts@workspace:packages/plugins/vercel-artifacts"],
 

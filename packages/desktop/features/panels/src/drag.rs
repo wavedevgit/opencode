@@ -365,7 +365,7 @@ pub fn note_zones(host: &dyn PanelsHost) {
 /// The floating layer a drag draws (`pane-drag-layer`): the drop target's bar or zone, and the
 /// dragged tab's title by the pointer.
 pub fn layer(host: &dyn PanelsHost, p: &Pal) -> Option<El> {
-    let PaneDragState::Dragging { title, at, target, .. } = &host.side().pane_drag.state else { return None };
+    let PaneDragState::Dragging { key, title, at, target, .. } = &host.side().pane_drag.state else { return None };
     let accent = p.v2.icon_accent;
     let mut layer = el().key("pane-drag-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert();
     if let Some(t) = target {
@@ -378,19 +378,106 @@ pub fn layer(host: &dyn PanelsHost, p: &Pal) -> Option<El> {
         };
         layer = layer.child(mark);
     }
-    let chip = el()
-        .key("pane-drag-title")
-        .absolute(at[0] + 12.0, at[1] + 12.0)
-        .unmirrored()
-        .paint_contained_self()
-        .max_w(240.0)
-        .h(28.0)
-        .px(10.0)
-        .center_y()
-        .radius(6.0)
-        .fill(p.bg_base)
-        .elevate(p.raised)
-        .opacity(0.9)
-        .child(text(title.clone()).font(rune::TextStyle::new(13.0, 400.0).lh(16.0)).color(p.text).truncate());
-    Some(layer.child(chip))
+    let pop_ready = target.is_none() && host.can_pop_out_panel_tab(key);
+    let preview = if pop_ready {
+        let x = (at[0] - 44.0).max(8.0);
+        let y = (at[1] + 10.0).max(8.0);
+        let tab_pill = rune::row()
+            .h(22.0)
+            .max_w(156.0)
+            .px(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(p.bg_base)
+            .border(1.0, p.border_muted)
+            .child(
+                text(title.clone())
+                    .font(rune::TextStyle::new(11.5, 530.0).lh(14.0))
+                    .color(p.text)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        let dots = rune::row()
+            .gap(4.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(p.border_muted))
+            .child(el().size(6.0, 6.0).radius(3.0).fill(p.border_muted))
+            .child(el().size(6.0, 6.0).radius(3.0).fill(p.border_muted));
+        let mini_bar = rune::row()
+            .w_full()
+            .h(30.0)
+            .px(7.0)
+            .gap(6.0)
+            .center_y()
+            .fill(p.bg_deep)
+            .child(tab_pill)
+            .child(rune::spacer())
+            .child(dots);
+        let body = rune::col()
+            .w_full()
+            .grow(1.0)
+            .px(10.0)
+            .py(9.0)
+            .gap(6.0)
+            .fill(p.bg_base)
+            .child(el().w(140.0).h(6.0).radius(3.0).fill(p.hover))
+            .child(el().w(184.0).h(6.0).radius(3.0).fill(p.hover.alpha(0.75)))
+            .child(el().w(114.0).h(6.0).radius(3.0).fill(p.hover.alpha(0.55)))
+            .child(rune::spacer())
+            .child(
+                rune::row()
+                    .h(20.0)
+                    .px(7.0)
+                    .center_y()
+                    .radius(5.0)
+                    .fill(accent.alpha(0.14))
+                    .border(1.0, accent.alpha(0.4))
+                    .child(
+                        text("Open in new window")
+                            .font(rune::TextStyle::new(10.5, 550.0).lh(13.0))
+                            .color(accent),
+                    ),
+            );
+        rune::col()
+            .key("pane-drag-title")
+            .absolute(x, y)
+            .unmirrored()
+            .paint_contained_self()
+            .w(232.0)
+            .h(134.0)
+            .radius(10.0)
+            .fill(p.bg_deep)
+            .border(1.5, accent.alpha(0.85))
+            .elevate(p.raised)
+            .opacity(0.96)
+            .clip_soft(0.0)
+            .child(mini_bar)
+            .child(
+                rune::col()
+                    .w_full()
+                    .grow(1.0)
+                    .px(4.0)
+                    .pb(4.0)
+                    .child(rune::col().w_full().grow(1.0).radius(7.0).clip_soft(0.0).child(body)),
+            )
+    } else {
+        rune::row()
+            .key("pane-drag-title")
+            .absolute(at[0] + 12.0, at[1] + 12.0)
+            .unmirrored()
+            .paint_contained_self()
+            .max_w(260.0)
+            .h(28.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(p.bg_base)
+            .border(1.0, p.border_muted)
+            .elevate(p.raised)
+            .opacity(0.95)
+            .child(text(title.clone()).font(rune::TextStyle::new(13.0, 450.0).lh(16.0)).color(p.text).truncate())
+    };
+    Some(layer.child(preview))
 }

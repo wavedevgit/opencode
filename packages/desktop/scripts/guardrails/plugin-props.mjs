@@ -2,7 +2,7 @@
 // node (crates/opencode-plugin-spec/contract.json: the node's props type, with what it extends). A
 // prop the host doesn't know is ignored at run time, so a typo or a wished-for prop (`autofocus` on
 // a button before the contract gave it, #664) silently does nothing.
-// Checks the props object literals of `ui.<node>(` calls in tracked `plugins/**/*.js`: the first
+// Checks the props object literals of `ui.<node>(` calls in built-in plugin scripts: the first
 // argument, and the second/third when it is an object literal (the `(style, props, children)` form).
 // Known misses are listed, one `path node prop` per line, in scripts/plugin-props-exceptions.txt:
 // a ratchet; a listed miss that is gone must be removed from the list.
@@ -175,14 +175,14 @@ function keys(code, open, end) {
 const misses = [];
 let calls = 0;
 let tables = 0;
-const pluginJsFiles = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "plugins/**/*.js"], {
+const pluginFiles = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "plugins/**/*.js", "plugins/**/*.jsx", "plugins/**/*.ts", "plugins/**/*.tsx"], {
   cwd: root,
   maxBuffer: 32 * 1024 * 1024,
 })
   .toString("utf8")
   .split("\0")
-  .filter((f) => f && existsSync(join(root, f)));
-for (const file of pluginJsFiles) {
+  .filter((f) => f && !f.endsWith(".d.ts") && existsSync(join(root, f)));
+for (const file of pluginFiles) {
   const src = readFileSync(join(root, file), "utf8");
   const code = blank(src);
   const line = (at) => code.slice(0, at).split("\n").length;

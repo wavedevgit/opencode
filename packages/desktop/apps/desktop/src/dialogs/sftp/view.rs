@@ -4,17 +4,21 @@ use opencode_ui::palette::{Pal, kit};
 use opencode_ui::popup::MenuButton as _;
 use opencode_ui::scroller::scroller;
 use opencode_ui::widgets::{self, DialogKind, DialogSize, Fit, dialog_card, dialog_window, sized_modal};
-use rune::{Cx, El, TextStyle, Tx, col, icon, row, rule, spacer, text};
+use rune::{Cx, El, TextStyle, Tx, col, el, icon, row, rule, spacer, text};
 use rune_kit::{ButtonVariant, ControlSize, Select, TextInput};
 use rune_theme_opencode::icons as ic;
 
 use crate::App;
-use super::rpc::{ConnectionMode, SftpEntry, format_size};
+use super::actions::{
+    confirm_rename_warning, create_new_folder, install_plugin, open_file_menu, open_folder_menu,
+    start_download, start_upload, submit_rename,
+};
+use super::rpc::{SftpEntry, format_size};
+use super::viewer::{open_file_preview, render_preview};
 use super::{
-    HOST_ANCHOR, InlineForm, LoadState, OpenState, SERVER_ANCHOR, SshForm, TransferState, close,
-    close_inline_form, install_plugin, modal_state, navigate_to, navigate_up, open_host_menu,
-    open_server_menu, open_state_mut, refresh, start_download, start_upload, submit_new_folder,
-    submit_path_edit, submit_ssh_form, toggle_new_folder, toggle_ssh_form,
+    InlineForm, LoadState, OpenState, SERVER_ANCHOR, TransferState, close, close_inline_form,
+    modal_state, navigate_to, navigate_up, open_server_menu, open_state_mut, refresh,
+    submit_path_edit,
 };
 
 const TITLE: TextStyle = TextStyle::new(15.0, 530.0).lh(20.0).tracking(-0.13);
@@ -22,119 +26,63 @@ const ROW_NAME: TextStyle = TextStyle::new(13.0, 450.0).lh(18.0);
 const META: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0);
 const INPUT_STYLE: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
 
-fn mode_label(st: &OpenState) -> String {
-    match &st.mode {
-        ConnectionMode::Server => "Direct server".to_owned(),
-        ConnectionMode::SshProfile(id) => st
-            .profiles
-            .iter()
-            .find(|p| p.id == *id)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "SSH host".to_owned()),
-        ConnectionMode::SshAdHoc { host, user, .. } => match user {
-            Some(u) => format!("{u}@{host}"),
-            None => host.clone(),
-        },
-    }
-}
-
-fn ssh_form_view(form: &SshForm, p: &Pal) -> El {
+fn rename_warning_banner(name: &str, p: &Pal) -> El {
     let k = &kit(p);
-    let field = |edit: &rune::TextEdit,
-                 placeholder: &str,
-                 label: &str,
-                 width: Option<f32>,
-                 getter: fn(&mut SshForm) -> &mut rune::TextEdit| {
-        TextInput::new(edit)
-            .placeholder(placeholder)
-            .label(label)
-            .spellcheck(false)
-            .width(width)
-            .height(28.0)
-            .text_style(INPUT_STYLE)
-            .selection_style(p.field_selection)
-            .on_edit_opt(move |s: &mut App| {
-                let st = open_state_mut(s)?;
-                match &mut st.form {
-                    InlineForm::AddSshHost(f) => Some(getter(f)),
-                    _ => None,
-                }
-            })
-            .on_change(|_: &mut App, tx: &mut Tx| tx.instant())
-            .on_submit(|s: &mut App, tx: &mut Tx| submit_ssh_form(s, true, tx))
-            .build(k)
-    };
-
-    let host_row = row()
-        .w_full()
-        .gap(8.0)
-        .child(field(&form.host, "Host (e.g. prod.example.com)", "SSH host", None, |f| &mut f.host))
-        .child(field(&form.port, "Port (22)", "SSH port", Some(96.0), |f| &mut f.port));
-
-    let auth_row = row()
-        .w_full()
-        .gap(8.0)
-        .child(field(&form.user, "Username (optional)", "SSH user", None, |f| &mut f.user))
-        .child(field(
-            &form.identity_file,
-            "Identity key (e.g. ~/.ssh/id_ed25519)",
-            "SSH identity key",
-            None,
-            |f| &mut f.identity_file,
-        ));
-
-    let name_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(field(&form.name, "Label (optional)", "Profile label", None, |f| &mut f.name))
-        .child(
-            widgets::button("Connect once", ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut App, tx: &mut Tx| submit_ssh_form(s, false, tx))
-                .build(k)
-                .key("sftp-ssh-connect-once"),
-        )
-        .child(
-            widgets::button("Save & Connect", ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut App, tx: &mut Tx| submit_ssh_form(s, true, tx))
-                .build(k)
-                .key("sftp-ssh-save-connect"),
-        )
-        .child(
-            widgets::button("Cancel", ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut App, tx: &mut Tx| close_inline_form(s, tx))
-                .build(k)
-                .key("sftp-ssh-cancel"),
-        );
-
     col()
-        .key("sftp-ssh-form")
+        .key("sftp-rename-warning")
         .w_full()
         .px(16.0)
-        .pb(12.0)
+        .pb(10.0)
         .child(
             col()
                 .w_full()
                 .padding(12.0)
                 .radius(8.0)
                 .fill(p.layer1)
-                .box_shadow(Pal::ring_in(p.border_muted))
+                .box_shadow(Pal::ring_in(p.danger))
                 .gap(8.0)
-                .child(text("Connect to an SSH host").font(ROW_NAME).color(p.text))
-                .child(host_row)
-                .child(auth_row)
-                .child(name_row),
+                .child(
+                    text(format!("Renaming \"{name}\" may break your active session"))
+                        .font(ROW_NAME)
+                        .color(p.danger)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    text("Your current session is running inside this folder. Renaming it will break the session — it's safer to ask the agent to rename it instead.")
+                        .font(META)
+                        .color(p.muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            widgets::button("Cancel", ButtonVariant::Contrast)
+                                .control_size(ControlSize::Regular)
+                                .on_press(|s: &mut App, tx: &mut Tx| close_inline_form(s, tx))
+                                .build(k)
+                                .key("sftp-rename-warn-cancel"),
+                        )
+                        .child(
+                            widgets::button("Rename anyway", ButtonVariant::Neutral)
+                                .control_size(ControlSize::Regular)
+                                .on_press(|s: &mut App, tx: &mut Tx| confirm_rename_warning(s, tx))
+                                .build(k)
+                                .key("sftp-rename-warn-confirm"),
+                        ),
+                ),
         )
 }
 
-fn new_folder_bar(edit: &rune::TextEdit, p: &Pal) -> El {
+fn inline_rename_row(entry: &SftpEntry, edit: &rune::TextEdit, idx: usize, p: &Pal) -> El {
     let k = &kit(p);
+    let glyph = if entry.is_dir { &ic::FOLDER } else { &ic::FILE_DOCUMENT };
+    let icon_color = if entry.is_dir { p.icon } else { p.icon_muted };
     let input = TextInput::new(edit)
-        .placeholder("New folder name")
-        .label("New folder name")
+        .placeholder("Name")
+        .label("Rename item")
         .spellcheck(false)
         .width(None)
         .height(28.0)
@@ -143,45 +91,51 @@ fn new_folder_bar(edit: &rune::TextEdit, p: &Pal) -> El {
         .on_edit_opt(|s: &mut App| {
             let st = open_state_mut(s)?;
             match &mut st.form {
-                InlineForm::NewFolder(ed) => Some(ed),
+                InlineForm::Rename { edit, .. } => Some(edit),
                 _ => None,
             }
         })
         .on_change(|_: &mut App, tx: &mut Tx| tx.instant())
-        .on_submit(|s: &mut App, tx: &mut Tx| submit_new_folder(s, tx))
-        .build(k);
+        .on_submit(|s: &mut App, tx: &mut Tx| submit_rename(s, tx))
+        .build(k)
+        .autofocus();
 
     row()
-        .key("sftp-new-folder-bar")
+        .key(format!("sftp-entry-rename-{idx}"))
         .w_full()
-        .px(16.0)
-        .pb(10.0)
-        .gap(8.0)
+        .px(12.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(p.layer2)
         .center_y()
-        .child(input)
+        .gap(8.0)
+        .child(icon(glyph, 16.0).color(icon_color))
+        .child(col().grow(1.0).shrink().min_w(0.0).child(input))
         .child(
-            widgets::button("Create folder", ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut App, tx: &mut Tx| submit_new_folder(s, tx))
+            widgets::button("Rename", ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut App, tx: &mut Tx| submit_rename(s, tx))
                 .build(k)
-                .key("sftp-new-folder-confirm"),
+                .key("sftp-rename-save"),
         )
         .child(
             widgets::button("Cancel", ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+                .control_size(ControlSize::Small)
                 .on_press(|s: &mut App, tx: &mut Tx| close_inline_form(s, tx))
                 .build(k)
-                .key("sftp-new-folder-cancel"),
+                .key("sftp-rename-cancel"),
         )
 }
 
-fn entry_row(entry: &SftpEntry, idx: usize, busy: bool, p: &Pal) -> El {
+fn entry_row(entry: &SftpEntry, idx: usize, busy: bool, selected: bool, p: &Pal) -> El {
     let k = &kit(p);
     let glyph = if entry.is_dir { &ic::FOLDER } else { &ic::FILE_DOCUMENT };
     let icon_color = if entry.is_dir { p.icon } else { p.icon_muted };
 
     if entry.is_dir {
         let next_path = entry.path.clone();
+        let menu_path = entry.path.clone();
+        let menu_name = entry.name.clone();
         return row()
             .key(format!("sftp-entry-dir-{idx}"))
             .w_full()
@@ -195,11 +149,18 @@ fn entry_row(entry: &SftpEntry, idx: usize, busy: bool, p: &Pal) -> El {
             .role("button")
             .label(format!("Open folder {}", entry.name))
             .on_press(move |s: &mut App, tx: &mut Tx| navigate_to(s, next_path.clone(), tx))
+            .on_secondary_press(move |s: &mut App, ev: rune::PointerPress, tx: &mut Tx| {
+                open_folder_menu(s, menu_path.clone(), menu_name.clone(), ev, tx);
+            })
             .child(icon(glyph, 16.0).color(icon_color))
             .child(text(entry.name.clone()).font(ROW_NAME).color(p.text).grow(1.0).truncate())
             .child(text("Folder").font(META).color(p.faint));
     }
 
+    let view_path = entry.path.clone();
+    let view_name = entry.name.clone();
+    let menu_path = entry.path.clone();
+    let menu_name = entry.name.clone();
     let dl_path = entry.path.clone();
     let dl_name = entry.name.clone();
     let dl_btn = widgets::button("Download", ButtonVariant::Neutral)
@@ -210,7 +171,7 @@ fn entry_row(entry: &SftpEntry, idx: usize, busy: bool, p: &Pal) -> El {
         .build(k)
         .key(format!("sftp-entry-dl-{idx}"));
 
-    row()
+    let mut base = row()
         .key(format!("sftp-entry-file-{idx}"))
         .w_full()
         .px(12.0)
@@ -218,7 +179,18 @@ fn entry_row(entry: &SftpEntry, idx: usize, busy: bool, p: &Pal) -> El {
         .radius(6.0)
         .center_y()
         .gap(10.0)
-        .child(icon(glyph, 16.0).color(icon_color))
+        .hover(p.hover)
+        .press(p.pressed)
+        .role("button")
+        .label(format!("View file {}", entry.name))
+        .on_press(move |s: &mut App, tx: &mut Tx| open_file_preview(s, view_path.clone(), view_name.clone(), tx))
+        .on_secondary_press(move |s: &mut App, ev: rune::PointerPress, tx: &mut Tx| {
+            open_file_menu(s, menu_path.clone(), menu_name.clone(), ev, tx);
+        });
+    if selected {
+        base = base.fill(p.layer2);
+    }
+    base.child(icon(glyph, 16.0).color(icon_color))
         .child(text(entry.name.clone()).font(ROW_NAME).color(p.text).grow(1.0).truncate())
         .child(text(format_size(entry.size)).font(META).color(p.muted))
         .child(dl_btn)
@@ -227,6 +199,7 @@ fn entry_row(entry: &SftpEntry, idx: usize, busy: bool, p: &Pal) -> El {
 fn body_content(st: &OpenState, p: &Pal) -> El {
     let k = &kit(p);
     let busy = !matches!(st.transfer, TransferState::Idle);
+    let active_preview = st.preview.active_path();
     match &st.load {
         LoadState::Loading => col()
             .w_full()
@@ -297,7 +270,14 @@ fn body_content(st: &OpenState, p: &Pal) -> El {
                 if idx > 0 {
                     list = list.child(rule(1.0, p.border_muted));
                 }
-                list = list.child(entry_row(entry, idx, busy, p));
+                if let InlineForm::Rename { path, edit, .. } = &st.form
+                    && *path == entry.path
+                {
+                    list = list.child(inline_rename_row(entry, edit, idx, p));
+                } else {
+                    let selected = !entry.is_dir && active_preview == Some(entry.path.as_str());
+                    list = list.child(entry_row(entry, idx, busy, selected, p));
+                }
             }
             list
         }
@@ -325,23 +305,6 @@ pub(super) fn render(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
             .menu_button(SERVER_ANCHOR, open_server_menu)
     });
 
-    let host_label = mode_label(st);
-    let host_picker = Select::new(HOST_ANCHOR, &[host_label.as_str()])
-        .current(Some(&host_label))
-        .label("Connection".to_owned())
-        .open(s.popup.open_at(HOST_ANCHOR))
-        .trigger(k)
-        .key(HOST_ANCHOR)
-        .role("button")
-        .menu_button(HOST_ANCHOR, open_host_menu);
-
-    let add_host_btn = widgets::button("SSH host", ButtonVariant::Neutral)
-        .icon(&ic::PLUS)
-        .control_size(ControlSize::Regular)
-        .on_press(|s: &mut App, tx: &mut Tx| toggle_ssh_form(s, tx))
-        .build(k)
-        .key("sftp-add-ssh-host");
-
     let close_btn = widgets::button("Close", ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .on_press(|s: &mut App, tx: &mut Tx| close(s, tx))
@@ -361,7 +324,7 @@ pub(super) fn render(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     if let Some(sp) = server_picker {
         header = header.child(sp);
     }
-    header = header.child(host_picker).child(add_host_btn).child(close_btn);
+    header = header.child(close_btn);
 
     let path_input = TextInput::new(&st.path_edit)
         .placeholder("Remote path")
@@ -391,7 +354,7 @@ pub(super) fn render(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
                 .build(k)
                 .key("sftp-nav-up"),
         )
-        .child(path_input)
+        .child(col().grow(1.0).shrink().min_w(0.0).child(path_input))
         .child(
             widgets::button("Refresh", ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
@@ -403,8 +366,8 @@ pub(super) fn render(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .child(
             widgets::button("New folder", ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
-                .disabled(loading || busy)
-                .on_press(|s: &mut App, tx: &mut Tx| toggle_new_folder(s, tx))
+                .disabled(loading || busy || !matches!(st.load, LoadState::Ready))
+                .on_press(|s: &mut App, tx: &mut Tx| create_new_folder(s, tx))
                 .build(k)
                 .key("sftp-new-folder"),
         )
@@ -422,6 +385,7 @@ pub(super) fn render(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         TransferState::Uploading(name) => Some(format!("Uploading {name}…")),
         TransferState::Downloading(name) => Some(format!("Downloading {name}…")),
         TransferState::CreatingFolder => Some("Creating folder…".to_owned()),
+        TransferState::Renaming(name) => Some(format!("Renaming {name}…")),
     }
     .map(|msg| {
         row()
@@ -437,6 +401,20 @@ pub(super) fn render(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         body_content(st, p),
     );
 
+    let main_area = if let Some(preview_pane) = render_preview(s, st, p) {
+        row()
+            .key("sftp-split-area")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(col().grow(0.36).shrink().min_w(260.0).h_full().min_h(0.0).child(scroll_body))
+            .child(el().w(1.0).h_full().fill(p.border_muted))
+            .child(col().grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).child(preview_pane))
+    } else {
+        scroll_body
+    };
+
     let mut card = dialog_card(p, DialogKind::Form)
         .key("sftp-dialog-card")
         .role("dialog")
@@ -446,17 +424,15 @@ pub(super) fn render(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .child(header)
         .child(toolbar);
 
-    match &st.form {
-        InlineForm::AddSshHost(form) => card = card.child(ssh_form_view(form, p)),
-        InlineForm::NewFolder(edit) => card = card.child(new_folder_bar(edit, p)),
-        InlineForm::None => {}
+    if let InlineForm::RenameWarning { original_name, .. } = &st.form {
+        card = card.child(rename_warning_banner(original_name, p));
     }
 
     if let Some(banner) = transfer_banner {
         card = card.child(banner);
     }
 
-    card = card.child(rule(1.0, p.border_muted)).child(scroll_body);
+    card = card.child(rule(1.0, p.border_muted)).child(main_area);
 
-    sized_modal("sftp-dialog", p, DialogSize::Large, Fit::Fixed, dialog_window(cx, s.effective_zoom()), card)
+    sized_modal("sftp-dialog", p, DialogSize::Fullscreen, Fit::Fixed, dialog_window(cx, s.effective_zoom()), card)
 }

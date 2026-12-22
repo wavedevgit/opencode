@@ -6,6 +6,7 @@
 //! startup modal explaining that the plugin is required and offering one-click auto-install to
 //! `~/.opencode/plugins/opencode-enhancements.js`.
 
+pub mod acp_harnesses;
 pub mod ponytail;
 pub mod servers;
 
@@ -41,27 +42,32 @@ export default {\n\
 
 #[cfg(not(target_arch = "wasm32"))]
 const USAGE_PLUGIN_SOURCE: &str =
-    include_str!("../../../../../../plugins/usage/opencode-usage.js");
+    include_str!("../../../../../../plugins/usage/opencode-usage.ts");
 
 #[cfg(not(target_arch = "wasm32"))]
 const TAILSCALE_PLUGIN_SOURCE: &str =
-    include_str!("../../../../../features/settings/src/pages/servers/tailscale_plugin.js");
+    include_str!("../../../../../features/settings/src/pages/servers/tailscale_plugin.ts");
 
 #[cfg(not(target_arch = "wasm32"))]
 const AUTO_RESUME_PLUGIN_SOURCE: &str =
-    include_str!("../../../../../../plugins/auto-resume/opencode-auto-resume.js");
+    include_str!("../../../../../../plugins/auto-resume/opencode-auto-resume.ts");
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SFTP_PLUGIN_SOURCE: &str =
-    include_str!("../../../../../../plugins/sftp/opencode-sftp.js");
+    include_str!("../../../../../../plugins/sftp/opencode-sftp.ts");
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const ACP_HARNESSES_PLUGIN_SOURCE: &str =
+    include_str!("../../../../../../plugins/acp-harnesses/opencode-acp-harnesses.ts");
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const BUNDLED_PLUGINS: &[(&str, &str)] = &[
-    ("opencode-enhancements.js", ENHANCEMENTS_PLUGIN_SOURCE),
-    ("opencode-usage.js", USAGE_PLUGIN_SOURCE),
-    ("opencode-tailscale.js", TAILSCALE_PLUGIN_SOURCE),
-    ("opencode-auto-resume.js", AUTO_RESUME_PLUGIN_SOURCE),
-    ("opencode-sftp.js", SFTP_PLUGIN_SOURCE),
+    ("opencode-enhancements.ts", ENHANCEMENTS_PLUGIN_SOURCE),
+    ("opencode-usage.ts", USAGE_PLUGIN_SOURCE),
+    ("opencode-tailscale.ts", TAILSCALE_PLUGIN_SOURCE),
+    ("opencode-auto-resume.ts", AUTO_RESUME_PLUGIN_SOURCE),
+    ("opencode-sftp.ts", SFTP_PLUGIN_SOURCE),
+    ("opencode-acp-harnesses.ts", ACP_HARNESSES_PLUGIN_SOURCE),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +246,7 @@ pub(super) fn install_to_disk() -> Result<String, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
         for (filename, source) in BUNDLED_PLUGINS {
             let path = dir.join(filename);
-            std::fs::write(&path, source).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+            opencode_kit::plugin_install::write(&path, source)?;
         }
     }
     Ok(format!("{} plugins in ~/.config/opencode/plugins/", BUNDLED_PLUGINS.len()))
@@ -285,6 +291,7 @@ pub fn recheck(s: &mut App, tx: &mut Tx) {
     ponytail::recheck(s, tx);
     crate::settings::pages::extensions::load(s);
     servers::refresh_all(s);
+    acp_harnesses::refresh_all(s);
 }
 
 pub fn install(s: &mut App, tx: &mut Tx) {
@@ -404,7 +411,7 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let title = "Enhancement plugins required";
     let detail = match reason {
         MissingReason::NotInstalled => {
-            "The OpenCode Enhanced plugins (Enhancements, Usage, Tailscale, Auto Resume, SFTP) are not all installed. Auto-install will place them in ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
+            "The OpenCode Enhanced plugins (Enhancements, Usage, Tailscale, Auto Resume, SFTP, External Coding Agents) are not all installed. Auto-install will place them in ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
         }
         MissingReason::ServerUnavailable => {
             "Could not verify whether all OpenCode Enhanced plugins are installed. Auto-install will place them in ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
@@ -435,7 +442,7 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .child(text(title).font(TITLE).color(p.text).wrap().w_full())
         .child(text(detail).font(widgets::BODY).color(p.muted).wrap().w_full())
         .child(
-            text("Destination: ~/.config/opencode/plugins/ (opencode-enhancements.js, opencode-usage.js, opencode-tailscale.js, opencode-auto-resume.js, opencode-sftp.js)")
+            text("Destination: ~/.config/opencode/plugins/ (opencode-enhancements.ts, opencode-usage.ts, opencode-tailscale.ts, opencode-auto-resume.ts, opencode-sftp.ts, opencode-acp-harnesses.ts)")
                 .font(opencode_ui::style::UI)
                 .color(p.faint)
                 .wrap()
@@ -479,6 +486,7 @@ impl Feature<App> for EnhancementsFeature {
                 .with_key(key)
                 .with_dismiss(|s, tx| dispatch(s, Event::DismissModal, tx)),
         );
+        acp_harnesses::register(builder);
         ponytail::register(builder);
         servers::register(builder);
         builder.schedule(crate::tick::stage::REACT_STATUS, "enhancements.startup_check", |s, _, tx| {

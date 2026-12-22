@@ -301,3 +301,55 @@ pub async fn fetch_token_usage(
     summary.sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
     summary
 }
+
+/// Merges local harness sessions (Claude Code, Codex, Gemini CLI) into an existing
+/// `TokenUsageSummary` (e.g. one returned by a remote server or older `opencode-usage` plugin),
+/// deduplicating by session ID so local servers never double-count.
+pub fn merge_local_harnesses(summary: &mut TokenUsageSummary) {
+    let local = super::harnesses::scan_local_harnesses();
+    if local.is_empty() {
+        return;
+    }
+    let existing_ids: std::collections::HashSet<String> = summary.sessions.iter().map(|s| s.id.clone()).collect();
+    let mut harnesses: BTreeSet<String> = summary.harnesses.iter().cloned().collect();
+    let mut models_map: BTreeMap<(String, String), ModelUsageRow> = summary
+        .by_model
+        .drain(..)
+        .map(|row| ((row.provider.clone(), row.model_id.clone()), row))
+        .collect();
+    let empty_catalog: HashMap<String, Rates> = HashMap::new();
+    let mut added = false;
+
+    for hs in local {
+        if existing_ids.contains(&hs.id) {
+            continue;
+        }
+        added = true;
+        record_session(
+            summary,
+            &mut models_map,
+            &mut harnesses,
+            &empty_catalog,
+            hs.id,
+            hs.title,
+            hs.harness,
+            hs.provider,
+            hs.model_id,
+            hs.updated,
+            hs.tokens,
+            0.0,
+        );
+    }
+
+    let mut by_model: Vec<ModelUsageRow> = models_map.into_values().collect();
+    if added {
+        by_model.sort_by(|a, b| {
+            b.estimated_api_usd
+                .total_cmp(&a.estimated_api_usd)
+                .then_with(|| b.tokens.total().cmp(&a.tokens.total()))
+        });
+        summary.sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+        summary.harnesses = sort_harnesses(harnesses);
+    }
+    summary.by_model = by_model;
+}

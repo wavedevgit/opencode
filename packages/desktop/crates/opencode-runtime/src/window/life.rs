@@ -15,6 +15,9 @@ pub enum Life {
     /// A dedicated popped-out Settings window (`opencode#67759`): excluded from `windowIds` and
     /// main-window counts, saves its own frame on close.
     Settings,
+    /// A dedicated popped-out file viewer window: excluded from `windowIds` and main-window counts,
+    /// forgotten on close.
+    File,
     /// Its close runs; it leaves the list.
     Closing,
     /// Gone from the list.
@@ -56,6 +59,7 @@ impl Life {
             (Life::Torn, LifeEvent::Closing { .. }) | (Life::Open, LifeEvent::Closing { keep: false }) => (Life::Closing, LifeEffect::Forget),
             (Life::Open, LifeEvent::Closing { keep: true }) => (Life::Kept, LifeEffect::Keep),
             (Life::Settings, LifeEvent::Closing { .. }) => (Life::Closing, LifeEffect::Keep),
+            (Life::File, LifeEvent::Closing { .. }) => (Life::Closing, LifeEffect::Forget),
             (Life::Closing, LifeEvent::Closed) => (Life::Closed, LifeEffect::None),
             (state, _) => (state, LifeEffect::None),
         }
@@ -76,5 +80,10 @@ impl Life {
     /// Whether this entry is the dedicated popped-out Settings window (`opencode#67759`).
     pub fn is_settings(self) -> bool {
         self == Life::Settings
+    }
+
+    /// Whether this entry is a dedicated popped-out file viewer window.
+    pub fn is_file(self) -> bool {
+        self == Life::File
     }
 }

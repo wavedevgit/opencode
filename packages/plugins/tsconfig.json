@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "noEmit": true, "strict": false, "strictNullChecks": true, "noUncheckedIndexedAccess": false },
+  "include": [
+    "sftp/opencode-sftp.ts",
+    "usage/opencode-usage.ts",
+    "auto-resume/opencode-auto-resume.ts",
+    "acp-harnesses/opencode-acp-harnesses.ts",
+    "../desktop/features/settings/src/pages/servers/tailscale_plugin.ts"
+  ]
+}

@@ -117,7 +117,7 @@ EOF
 }
 EOF
 
-  cat <<EOF > "$TARGET/init.js"
+  cat <<EOF > "$TARGET/init.ts"
 // ${TITLE} plugin (\`plugins/${ID}\`): Lane A UI feature hot-reloaded under \`--plugin-hot\`.
 
 const plugin = require("@opencode/plugin");
@@ -187,7 +187,7 @@ EOF
   cat <<EOF
 Created Lane A Psychoscript JS plugin:
   plugins/${ID}/plugin.toml
-  plugins/${ID}/init.js
+  plugins/${ID}/init.ts
   plugins/${ID}/locales/en.json
 
 Next step (0 ms Rust rebuild; hot reloads on save):

@@ -321,6 +321,10 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
     let pin_click = r.clone();
     let pin_ctx = r.clone();
     let pin_close = r.clone();
+    let pin_drag_uid = format!("pin-h:{}", r.key());
+    let pin_press_uid = pin_drag_uid.clone();
+    let pin_drag_srv = r.server.clone();
+    let pin_drag_id = r.session_id.clone();
     let mut slot = row()
         .key(format!("pin-h-{}", r.key()))
         .role("tab")
@@ -334,7 +338,23 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
         .fill(if d.active { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
         .hover(if d.active || marked { Color::TRANSPARENT } else { p.hover })
         .hover_motion(INSTANT, INSTANT)
-        .on_press(move |s: &mut App, tx: &mut Tx| pins::open_pin(s, &pin_click, tx))
+        .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+            crate::shell::navigation::row_drag::on_drag(
+                s,
+                &pin_drag_uid,
+                &pin_drag_srv,
+                &pin_drag_id,
+                crate::shell::navigation::row_drag::TearAxis::Vertical,
+                d,
+                tx,
+            );
+        })
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if crate::shell::navigation::row_drag::take_press(s, &pin_press_uid) {
+                return;
+            }
+            pins::open_pin(s, &pin_click, tx);
+        })
         // A middle click unpins it and closes its tab (`onMiddleClick`, opencode#66265).
         .closable_tab(move |s: &mut App, tx: &mut Tx| pins::close(s, &pin_close, tx))
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_pin_menu(s, &pin_ctx, press, tx))

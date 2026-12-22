@@ -11,7 +11,10 @@ use session_view::turn_errors::{date_time, short_time};
 use crate::servers::runtime::same_peer_key;
 use crate::{App, Route};
 
-use super::{SessionState, active_limit_window, arm, cancel, dismiss_error, model_for, session_state};
+use super::{
+    SessionState, active_limit_window, active_low_usage_warning, arm, cancel, dismiss_error,
+    dismiss_warning, model_for, session_state,
+};
 
 fn format_reset_time(reset_at_ms: i64, now_ms: i64) -> String {
     let target = LocalTime::at(reset_at_ms);
@@ -99,12 +102,13 @@ pub(crate) fn bar(s: &App, p: &Pal, session_id: &str) -> Option<El> {
                 .on_press(move |s: &mut App, tx: &mut Tx| dismiss_error(s, &sid_dismiss, tx))
                 .build(k)
                 .key("session-auto-resume-dismiss");
-            let actions = if let Some(lim) = limit {
+            let actions = if let Some(lim) = limit
+                && let Some(reset_at) = lim.reset_at_ms
+            {
                 let sid_retry = session_id.to_owned();
                 let model = model_for(s, session_id);
                 let prov = Some(lim.provider.clone()).filter(|v| !v.is_empty()).or_else(|| model.as_ref().map(|m| m.provider.clone()));
                 let mdl = model.map(|m| m.id);
-                let reset_at = lim.reset_at_ms;
                 let retry_btn = widgets::button("Auto resume", ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut App, tx: &mut Tx| {
@@ -119,30 +123,52 @@ pub(crate) fn bar(s: &App, p: &Pal, session_id: &str) -> Option<El> {
             (p.danger, message, None, actions)
         }
         _ => {
-            let lim = limit?;
-            let sid = session_id.to_owned();
-            let model = model_for(s, session_id);
-            let prov = Some(lim.provider.clone()).filter(|v| !v.is_empty()).or_else(|| model.as_ref().map(|m| m.provider.clone()));
-            let mdl = model.map(|m| m.id);
-            let reset_at = lim.reset_at_ms;
-            let arm_btn = widgets::button("Auto resume", ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App, tx: &mut Tx| {
-                    arm(s, sid.clone(), reset_at, prov.clone(), mdl.clone(), tx);
-                })
-                .build(k)
-                .key("session-auto-resume-arm");
-            let dot = if lim.limited || lim.percent >= 100.0 {
-                p.danger
+            if let Some(lim) = limit {
+                let sid = session_id.to_owned();
+                let model = model_for(s, session_id);
+                let prov = Some(lim.provider.clone())
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| model.as_ref().map(|m| m.provider.clone()));
+                let mdl = model.map(|m| m.id);
+                let action_btn = if let Some(reset_at) = lim.reset_at_ms {
+                    widgets::button("Auto resume", ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                            arm(s, sid.clone(), reset_at, prov.clone(), mdl.clone(), tx);
+                        })
+                        .build(k)
+                        .key("session-auto-resume-arm")
+                } else {
+                    widgets::button("Checking reset…", ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .disabled(true)
+                        .build(k)
+                        .key("session-auto-resume-checking")
+                };
+                let lead = if lim.stopped_for_limit {
+                    "Usage limit reached".to_owned()
+                } else {
+                    format!("{} limit reached", lim.window_label)
+                };
+                let detail = lim.reset_at_ms.map(|ts| format_reset_time(ts, now_ms));
+                (p.danger, lead, detail, action_btn)
             } else {
-                p.v1_icon_warning
-            };
-            let lead = if lim.limited || lim.percent >= 100.0 {
-                "Model limit reached".to_owned()
-            } else {
-                format!("{} limit at {:.0}%", lim.window_label, lim.percent.clamp(0.0, 100.0))
-            };
-            (dot, lead, Some(format_reset_time(reset_at, now_ms)), arm_btn)
+                let warn = active_low_usage_warning(s, server, session_id)?;
+                let key = warn.dismiss_key.clone();
+                let dismiss_btn = widgets::button("Dismiss", ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut App, tx: &mut Tx| dismiss_warning(s, key.clone(), tx))
+                    .build(k)
+                    .key("session-usage-warning-dismiss");
+                let left_pct = warn.remaining_percent.round() as i32;
+                let lead = if warn.same_provider || warn.provider.is_empty() {
+                    format!("{} limit low ({left_pct}% left)", warn.window_label)
+                } else {
+                    format!("{} {} limit low ({left_pct}% left)", warn.provider, warn.window_label)
+                };
+                let detail = warn.reset_at_ms.map(|ts| format_reset_time(ts, now_ms));
+                (p.v1_icon_warning, lead, detail, dismiss_btn)
+            }
         }
     };
 

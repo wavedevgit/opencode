@@ -648,11 +648,11 @@ impl App {
 
     pub fn restore_ui(&mut self, doc: &WindowDoc, server: &str) { restore_ui(self, doc, server); self.kernel.slots.untracked(&RESTORE).note_parked_drafts_changed(); }
     pub fn tell_storage_notice(&mut self) -> bool { tell_storage_notice(self) }
-    pub fn hydrate_restore(&mut self) -> bool { let c = !self.window.is_settings() && hydrate_restore(self); if c { self.kernel.slots.untracked(&RESTORE).note_parked_drafts_changed(); } c }
+    pub fn hydrate_restore(&mut self) -> bool { let c = !self.window.is_aux() && hydrate_restore(self); if c { self.kernel.slots.untracked(&RESTORE).note_parked_drafts_changed(); } c }
     pub fn resume_settings_page(&mut self) { resume_settings_page(self); }
 
     pub fn save_on_close(&mut self) {
-        if self.window.is_settings() {
+        if self.window.is_aux() {
             self.before_close();
             self.after_close();
             self.storage_flush(FlushReason::Close, false);
@@ -663,7 +663,7 @@ impl App {
     }
 
     pub fn save_on_quit(&mut self) {
-        if self.window.is_settings() { self.after_quit(); return; }
+        if self.window.is_aux() { self.after_quit(); return; }
         self.flush_launch_saved();
         save_on_quit(self);
     }
@@ -679,7 +679,7 @@ impl App {
     pub(crate) fn draft_documents(&self) -> HashMap<String, String> { draft_documents(self) }
     pub(crate) fn flush_pending_draft(&mut self) { if self.persists() && self.kernel.slots.untracked(&RESTORE).has_pending_draft_debounce() { persist::flush_pending_active_draft(self); } }
     pub(crate) fn arm_composer_draft_persist(&mut self, tx: &mut Tx) {
-        if !crate::attended() || rune::Tracked::untracked(&self.window).is_settings() || !matches!(*rune::Tracked::untracked(&self.source), crate::Source::Live { .. }) { return; }
+        if !crate::attended() || rune::Tracked::untracked(&self.window).is_aux() || !matches!(*rune::Tracked::untracked(&self.source), crate::Source::Live { .. }) { return; }
         let (v, now, r, srv) = (urgent_persist_ver(self), tx.clock(), self.kernel.slots.untracked(&RESTORE), self.checkout.active_untracked());
         let flush = persist::arm_draft_persist(r, (v.composer, v.attach, v.quote, v.add_menu), (v.parked_drafts, v.tabs, v.route, v.checkout), srv, now, tx);
         undo::arm_undo_settle(r, &rune::Tracked::untracked(&self.window).id, srv, rune::Tracked::untracked(&self.composer), rune::Tracked::version(&self.composer), now, tx);
@@ -693,7 +693,7 @@ impl App {
         let c = self.kernel.slots.untracked(&SIDE_PERSIST);
         c.clean_tick.set(None);
         let _ = c.step_scroll_defer(ScrollDeferEvent::Flush { has_tx: false }, None);
-        if !self.window.is_settings() { persist::poll_restore_side(self, now); }
+        if !self.window.is_aux() { persist::poll_restore_side(self, now); }
     }
     pub(crate) fn composer_holds(&self, key: &str) -> bool { composer_holds(self, key) }
     #[cfg(not(target_arch = "wasm32"))]
@@ -743,7 +743,7 @@ impl Feature<App> for RestoreFeature {
         builder.schedule(stage::REACT_SHELL, "restore.show_draft", |s, _, _| s.show_draft()).after("narrow.poll");
         builder.schedule(stage::PERSIST_FLUSH, "restore.persist", |s, now, tx| {
             if !s.persists() { return false; }
-            let is_settings = s.window.is_settings();
+            let is_settings = s.window.is_aux();
             let mut changed = s.tell_storage_notice();
             if !is_settings && !s.kernel.slots.untracked(&RESTORE).hydrated() { changed |= s.hydrate_restore(); }
             changed |= crate::crash_notice::poll(s);

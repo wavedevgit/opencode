@@ -17,9 +17,9 @@ use crate::{list, setting, switch};
 
 const META: rune::TextStyle = rune::TextStyle::new(11.0, 440.0).lh(14.0);
 const QR_CELL_PT: f32 = 4.0;
-const PLUGIN_FILE_NAME: &str = "opencode-tailscale.js";
+const PLUGIN_FILE_NAME: &str = "opencode-tailscale.ts";
 #[cfg(not(target_arch = "wasm32"))]
-const PLUGIN_SOURCE: &str = include_str!("tailscale_plugin.js");
+const PLUGIN_SOURCE: &str = include_str!("tailscale_plugin.ts");
 
 #[derive(Clone, Debug)]
 pub struct QrCode {
@@ -251,11 +251,10 @@ fn install_plugin_files() -> Result<(), String> {
         .unwrap_or_else(|| home.join(".config"));
     let primary = xdg_config.join("opencode").join("plugins");
     std::fs::create_dir_all(&primary).map_err(|e| format!("Could not create {}: {e}", primary.display()))?;
-    std::fs::write(primary.join(PLUGIN_FILE_NAME), PLUGIN_SOURCE)
-        .map_err(|e| format!("Could not write plugin: {e}"))?;
+    opencode_kit::plugin_install::write(&primary.join(PLUGIN_FILE_NAME), PLUGIN_SOURCE)?;
     let secondary = home.join(".opencode").join("plugins");
     if std::fs::create_dir_all(&secondary).is_ok() {
-        let _ = std::fs::write(secondary.join(PLUGIN_FILE_NAME), PLUGIN_SOURCE);
+        opencode_kit::plugin_install::write(&secondary.join(PLUGIN_FILE_NAME), PLUGIN_SOURCE)?;
     }
     Ok(())
 }

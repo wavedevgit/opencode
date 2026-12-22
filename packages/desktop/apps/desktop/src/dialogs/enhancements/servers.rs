@@ -115,12 +115,14 @@ pub fn refresh_all(s: &mut App) {
     for target in targets {
         refresh_target(s, target);
     }
+    super::acp_harnesses::refresh_all(s);
 }
 
 pub fn refresh_one(s: &mut App, key: &ServerKey) {
     if let Some(target) = connected_servers(s).into_iter().find(|t| t.key == *key) {
         refresh_target(s, target);
     }
+    super::acp_harnesses::refresh_one(s, key);
 }
 
 fn refresh_target(s: &mut App, target: TargetServer) {
@@ -377,15 +379,16 @@ fn install_target(s: &mut App, target: TargetServer) {
                     }
                     slot.revision = slot.revision.wrapping_add(1);
                 }
+                let display_name = if name.trim().is_empty() { "This computer" } else { name.as_str() };
                 match install_res {
                     Ok(label) => {
                         s.toast_succeed(
-                            format!("Installed plugins on {name}"),
+                            format!("Installed plugins on {display_name}"),
                             format!("Installed {label}."),
                         );
                     }
                     Err(err) => {
-                        s.toast_fail(format!("Install failed on {name}"), err);
+                        s.toast_fail(format!("Install failed on {display_name}"), err);
                     }
                 }
                 tx.instant();
@@ -470,16 +473,36 @@ async fn run_remote_shell(srv: &Server, dir: Option<&str>, script: String, timeo
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn install_remote_via_shell(srv: &Server, dir: Option<&str>) -> Result<String, String> {
-    let mut script = String::from(
+    // Keep every `sh -c` command well under Linux's 128 KiB `MAX_ARG_STRLEN` limit by creating
+    // plugin directories first and writing each plugin in <= 36 KiB base64 chunks (a multiple of 4
+    // so every chunk decodes independently without padding issues).
+    const CHUNK_B64_BYTES: usize = 36_000;
+    let init_script = String::from(
         "set -e; CFG=\"${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mkdir -p \"$CFG\" \"$ALT\"",
     );
+    run_remote_shell(srv, dir, init_script, 15_000).await?;
+
     for (filename, source) in super::BUNDLED_PLUGINS {
+        let legacy = format!("{}.js", filename.trim_end_matches(".ts"));
+        let check_script = format!(
+            "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; for D in \"$CFG\" \"$ALT\"; do if [ -f \"$D/{legacy}\" ]; then test ! -e \"$D/{legacy}.pre-typescript\"; fi; done"
+        );
+        run_remote_shell(srv, dir, check_script, 15_000).await?;
         let encoded = base64_encode(source.as_bytes());
-        script.push_str(&format!(
-            "; printf '%s' '{encoded}' | base64 -d | tee \"$CFG/{filename}\" \"$ALT/{filename}\" >/dev/null"
-        ));
+        let bytes = encoded.as_bytes();
+        for (idx, chunk) in bytes.chunks(CHUNK_B64_BYTES).enumerate() {
+            let chunk_str = std::str::from_utf8(chunk).unwrap_or("");
+            let redir = if idx == 0 { ">" } else { ">>" };
+            let script = format!(
+                "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; printf '%s' '{chunk_str}' | base64 -d {redir} \"$CFG/{filename}.installing\""
+            );
+            run_remote_shell(srv, dir, script, 15_000).await?;
+        }
+        let copy_script = format!(
+            "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; cp \"$CFG/{filename}.installing\" \"$ALT/{filename}.installing\"; for D in \"$CFG\" \"$ALT\"; do mv \"$D/{filename}.installing\" \"$D/{filename}\"; if [ -f \"$D/{legacy}\" ]; then mv \"$D/{legacy}\" \"$D/{legacy}.pre-typescript\"; fi; done"
+        );
+        run_remote_shell(srv, dir, copy_script, 15_000).await?;
     }
-    run_remote_shell(srv, dir, script, 20_000).await?;
     Ok(format!("{} plugins on remote server", super::BUNDLED_PLUGINS.len()))
 }
 

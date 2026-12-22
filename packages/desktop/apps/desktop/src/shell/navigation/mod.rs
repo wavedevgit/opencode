@@ -14,6 +14,7 @@ mod rename;
 pub(crate) mod pin_drag;
 mod row;
 mod row_actions;
+pub(crate) mod row_drag;
 pub mod source;
 pub(crate) mod subagents;
 pub mod tabs;
@@ -400,6 +401,18 @@ impl Feature<App> for NewNavigationFeature {
         builder.register_slot(&NEW_NAV);
         builder.register_slot(&pin_drag::PIN_DRAG);
         builder.register_slot(&pin_drag::PIN_LIVE);
+        builder.register_slot(&row_drag::ROW_DRAG);
+        builder.register_overlay(
+            OverlayRegistration::<App>::new(row_drag::OVERLAY_ID).with_render(
+                crate::overlays::layer::FLOATING_CHROME,
+                |s, cx| {
+                    let p = &crate::palette::pal(s.dark(cx));
+                    row_drag::layer(s, p).into_iter().collect()
+                },
+            ),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        builder.register_slot(&crate::view::file_window::FILE_WINDOW);
         builder.register_overlay(
             OverlayRegistration::<App>::new(layout_editor::OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {

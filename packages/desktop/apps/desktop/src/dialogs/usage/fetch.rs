@@ -414,10 +414,14 @@ fn apply_opencode_limits(usage: &mut AccountUsage, limits: Result<&Value, &str>)
 /// Fetches `{ [provider]: { id: "unique-short-id", usage: { ... } } }` for one OpenCode server.
 pub async fn fetch_for_server(
     srv: &Server,
+    is_local: bool,
     active_dir: Option<&str>,
     include_other_harnesses: bool,
 ) -> UsageSnapshot {
-    if let Some(snap) = super::plugin_rpc::try_fetch_via_plugin(srv, active_dir, include_other_harnesses).await {
+    if let Some(mut snap) = super::plugin_rpc::try_fetch_via_plugin(srv, active_dir, include_other_harnesses).await {
+        if is_local && include_other_harnesses {
+            super::tokens::merge_local_harnesses(&mut snap.tokens);
+        }
         return snap;
     }
 
@@ -451,7 +455,7 @@ pub async fn fetch_for_server(
     let opencode_limits = srv
         .call_within("GET", &limits_path, None, std::time::Duration::from_secs(15))
         .await;
-    let tokens = super::tokens::fetch_token_usage(srv, srv_timeout, include_other_harnesses).await;
+    let tokens = super::tokens::fetch_token_usage(srv, srv_timeout, is_local && include_other_harnesses).await;
 
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for c in &creds {
