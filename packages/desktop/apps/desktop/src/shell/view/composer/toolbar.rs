@@ -254,6 +254,10 @@ pub(super) fn trailing(s: &App, p: &Pal, scope: &str) -> Vec<El> {
             meta.presets,
             meta.badge_stamp,
         ),
+        (
+            crate::plugin_host::ui::slots::slot_surfaces_version(s, opencode_plugin_spec::SlotName::ComposerTrailing),
+            crate::plugin_host::composer_trailing_context(s),
+        ),
     );
     vec![rune::region_with(key.clone(), inputs, || {
         row()
@@ -365,6 +369,18 @@ fn trailing_inner(s: &App, p: &Pal, scope: &str, meta: &ToolbarModelMeta) -> Vec
         if show_mic {
             out.push(m.mr(MIC_GAP));
         }
+    }
+    let trailing = crate::plugin_host::composer_trailing_slots(s, p);
+    if !trailing.is_empty() {
+        out.push(
+            row()
+                .key("composer-trailing-slots")
+                .h(28.0)
+                .center_y()
+                .gap(MIC_GAP)
+                .mr(MIC_GAP)
+                .children(trailing),
+        );
     }
     out
 }

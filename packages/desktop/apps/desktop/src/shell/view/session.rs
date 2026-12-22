@@ -94,7 +94,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, w
     let session_surfaces_ver = crate::plugin_host::session_surfaces_version(s);
     let session_tip_ver = crate::plugin_host::ui::tooltip::slot_version_any(
         s,
-        &["slot:session.message.footer:", "code:"],
+        &["slot:session.message.footer:", "slot:session.message.actions:", "code:"],
     );
     let composer_surfaces_ver = crate::plugin_host::composer_surfaces_version(s);
     let pill_tip_ver = crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]);

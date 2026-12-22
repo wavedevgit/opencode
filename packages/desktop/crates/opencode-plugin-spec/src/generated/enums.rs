@@ -164,8 +164,12 @@ string_enum! {
         HomeMain = "home.main",
         /// Rendered directly below the new-session (draft) composer. Receives `{ server?, directory? }`.
         NewSessionComposerAfter = "new-session.composer.after",
+        /// Rendered in the composer toolbar immediately before the submit button. Receives `{ sessionId?, directory? }`.
+        ComposerTrailing = "composer.trailing",
         /// Rendered beneath each assistant turn in the session timeline. Receives `{ sessionId, messageId, model?, provider?, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, cost, steps, completed }`.
         SessionMessageFooter = "session.message.footer",
+        /// Rendered beside the assistant reply's Copy action in the session timeline. Receives `{ sessionId, messageId, text }`, where `messageId` is the final assistant message of the reply.
+        SessionMessageActions = "session.message.actions",
         /// Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`.
         SessionMessageMenu = "session.message.menu",
         /// Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`.
@@ -1186,7 +1190,7 @@ string_enum! {
         Embeds = "embeds",
         /// Register and control auxiliary plugin windows (`ctx.AddWindow`, `Windows`).
         Windows = "windows",
-        /// Capture audio from the system microphone (`Audio.StartCaptureAsync`).
+        /// Capture audio from the system microphone (`Audio.StartCaptureAsync`) and record or transcribe it with Hex (`Hex`).
         Microphone = "microphone",
         /// Read content from the system clipboard (`System.ClipboardImageAsync`).
         ClipboardRead = "clipboard-read",

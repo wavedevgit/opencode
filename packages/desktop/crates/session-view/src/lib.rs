@@ -582,6 +582,14 @@ pub trait TimelineHost: Sized + 'static {
     fn turn_tail_extra_version(&self, _session: &str) -> Option<(&str, u64)> {
         None
     }
+    /// Actions rendered beside the assistant reply's Copy button (`session.message.actions`).
+    fn message_actions(&self, _p: &palette::Pal, _session: &str, _id: &str, _text: &str) -> Vec<El> {
+        Vec::new()
+    }
+    /// Memo invalidation stamp for [`Self::message_actions`].
+    fn message_actions_version(&self) -> u64 {
+        0
+    }
     /// Extra elements rendered beneath an assistant turn's footer (`session.message.footer`).
     fn message_footer(&self, _p: &palette::Pal, _info: &timeline::MessageFooterInfo<'_>) -> Vec<El> {
         Vec::new()

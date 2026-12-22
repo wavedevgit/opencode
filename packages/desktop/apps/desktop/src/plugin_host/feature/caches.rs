@@ -32,7 +32,7 @@ pub(crate) fn surface_key_session<'a>(
         strip_contrib_id(rest, contribs.code_blocks.iter().map(|c| c.spec.id.as_str()))?
     } else if let Some(rest) = key.strip_prefix("slot:") {
         let (slot_name, tail) = rest.split_once(':')?;
-        if !slot_name.starts_with("session.") {
+        if !slot_name.starts_with("session.") && slot_name != "composer.trailing" {
             return None;
         }
         let after = strip_contrib_id(
@@ -48,7 +48,9 @@ pub(crate) fn surface_key_session<'a>(
             "session.panel.new"
             | "session.panel.new.list"
             | "session.message.footer"
-            | "session.message.menu" => after.split(':').next()?,
+            | "session.message.actions"
+            | "session.message.menu"
+            | "composer.trailing" => after.split(':').next()?,
             _ => return None,
         };
         return (!sid.is_empty()).then_some(sid);

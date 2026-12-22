@@ -24,6 +24,8 @@ pub enum Held {
     Power(u64),
     /// An `Askpass.Listen` endpoint.
     Askpass(u64),
+    /// A `Hex.StartCaptureAsync` capture.
+    Hex(u64),
 }
 
 /// One contribution: its decoded spec, the functions it handed over, and its interned key.

@@ -61,6 +61,8 @@ impl PluginHostFeature {
                     !settings_open && on_home && live_slot
                 } else if surface.starts_with("slot:new-session.composer.after:") {
                     !settings_open && on_draft && live_slot
+                } else if surface.starts_with("slot:composer.trailing:") {
+                    !settings_open && live_slot && surface_key_session(surface, &contribs).map_or(on_draft, is_active_sid)
                 } else if surface.starts_with("slot:session.message.menu:") {
                     popup_open && live_slot
                 } else if surface.starts_with("panel:")

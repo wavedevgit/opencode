@@ -4,9 +4,9 @@
 use crate::{Half, string_enum};
 
 /// The contract version this crate describes.
-pub const CONTRACT: &str = "1.21";
+pub const CONTRACT: &str = "1.23";
 pub const CONTRACT_MAJOR: u16 = 1;
-pub const CONTRACT_MINOR: u16 = 21;
+pub const CONTRACT_MINOR: u16 = 23;
 
 string_enum! {
     /// A contribution kind, by its contract name.
@@ -202,6 +202,8 @@ string_enum! {
         Video = "Video",
         /// Bidirectional audio: clip and in-memory buffer playback, cross-platform system TTS, and supervised microphone capture.
         Audio = "Audio",
+        /// Hex speech-to-text: records through the local Hex app's capture API and transcribes captured WAV audio with its model.
+        Hex = "Hex",
         /// The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format.
         I18n = "I18n",
         /// Client WebSocket connections off the UI thread.
@@ -260,6 +262,7 @@ impl ServiceName {
             Self::Images => &[Half::Window],
             Self::Video => &[Half::Window],
             Self::Audio => &[Half::Window],
+            Self::Hex => &[Half::Window],
             Self::I18n => &[Half::Window, Half::App],
             Self::WebSocket => &[Half::Window, Half::App],
             Self::Plugins => &[Half::Window, Half::App],
@@ -309,6 +312,7 @@ impl ServiceName {
             Self::Images => &["Load", "LoadWorkspace", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "Release"],
             Self::Video => &["Open", "Play", "Pause", "Seek", "SetMuted", "SetVolume", "SetLoop", "State", "Release", "Changed"],
             Self::Audio => &["SpeakAsync", "StopSpeaking", "VoicesAsync", "PlayFileAsync", "PlayBytesAsync", "Pause", "Resume", "Stop", "ListInputDevicesAsync", "StartCaptureAsync"],
+            Self::Hex => &["TranscribeAsync", "StartCaptureAsync", "FinishCaptureAsync", "CancelCapture"],
             Self::I18n => &["T", "Has", "Locale", "Direction", "Plural", "Number", "Date", "RelativeTime", "RelativeDay", "List", "Changed"],
             Self::WebSocket => &["Connect"],
             Self::Plugins => &["ListAsync", "CheckUpdatesAsync", "UpdateAsync"],

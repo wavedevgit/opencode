@@ -1,6 +1,6 @@
 //! Settled turn footers (`settled_tail`) and shared footer widgets for `TurnTail` / `TurnFooter`.
 
-use opencode_kit::model::{Message, Part, Transcript};
+use opencode_kit::model::{Message, Transcript};
 use rune::{El, Tx, row, text};
 
 use super::super::parts::{META, reply_meta, settled_hover, sources_of};
@@ -31,6 +31,9 @@ pub(super) fn footer<S: TimelineHost>(
         let button = copy_button(s, p, &t.session, t.messages[i].id(), shown);
         let margin = if chip.is_some() { 4.0 } else if label { 0.0 } else { COPY_AT.0 };
         let mut content = row().key("actions").h(COPY).gap(4.0).center_y().child(button.ml(margin));
+        if let Some(actions) = reply_actions(s, p, t, i, shown) {
+            content = content.child(actions);
+        }
         if shown || leaving {
             let meta = reply_meta(s, t, i);
             if !meta.is_empty() { content = content.child(meta_row(p, meta)); }
@@ -93,6 +96,17 @@ pub(in crate::timeline) fn sealed_row<S: TimelineHost>(
     super::wrap_tail(lane, turn_media, plugin_footer)
 }
 
+/// Plugin actions beside Copy for a finished reply (`session.message.actions`).
+fn reply_actions<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, index: usize, shown: bool) -> Option<El> {
+    if s.message_actions_version() == 0 { return None; }
+    let id = t.messages[index].id();
+    let text = super::super::parts::assistant_text(&t.messages[index]);
+    let items = s.message_actions(p, &t.session, id, &text);
+    if items.is_empty() { return None; }
+    let row = row().key("plugin-actions").h(COPY).gap(4.0).center_y().children(items);
+    Some(if shown { row } else { crate::style::hover_reveal(row) })
+}
+
 /// The 20 pt Copy icon button: wired for press when `enabled`, inert placeholder while hidden so
 /// its fade stays bound on the active lane.
 pub(super) fn copy_button<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, enabled: bool) -> El {
@@ -132,19 +146,7 @@ fn copy_press<S: TimelineHost>(s: &S, p: &Pal, button: El, session: &str, id: &s
             if s.line_hold().is_draining(&session, &id) || s.working_state().waiting_for_reply(&session, &id) { return; }
             let copied = s
                 .with_transcript(&session, |t| {
-                    t.messages.iter().find(|m| m.id() == id).and_then(|m| match m {
-                        Message::Assistant(a) => Some(
-                            a.parts
-                                .iter()
-                                .filter_map(|part| match part {
-                                    Part::Text { text } => Some(text.as_cow()),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n\n"),
-                        ),
-                        _ => None,
-                    })
+                    t.messages.iter().find(|m| m.id() == id).map(super::super::parts::assistant_text)
                 })
                 .flatten();
             if let Some(body) = copied {

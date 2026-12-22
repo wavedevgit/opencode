@@ -274,6 +274,7 @@ impl RowSpec {
                     let favicons = (chip.is_some() && ctx.sources_icons)
                         .then(|| s.media_store().markdown.version());
                     let footer_ver = s.message_footer_version();
+                    let actions_ver = s.message_actions_version();
                     let footer_info = (footer_ver != 0)
                         .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(anchor), true))
                         .flatten();
@@ -289,7 +290,7 @@ impl RowSpec {
                         ([*interrupted, *sources, keep_copy, draining], sealing, extra.to_bits()),
                         crate::copied::stamp(s),
                         (meta, chip),
-                        (favicons, footer_ver, footer_info, turn_media_ver),
+                        (favicons, footer_ver, actions_ver, footer_info, turn_media_ver),
                     );
                     let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_TURN_FOOTER, ver);
                     if let Some(w) = cache && sealing.is_none() && !draining {

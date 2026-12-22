@@ -178,7 +178,13 @@ impl Hex {
 
     /// Transcribes a kept recording with the first model Hex has ready.
     pub fn transcribe(&self, wav: &Path) -> Result<String, String> {
-        let bytes = whole(std::fs::read(wav).map_err(|_| "the recording is gone".to_owned())?);
+        let bytes = std::fs::read(wav).map_err(|_| "the recording is gone".to_owned())?;
+        self.transcribe_bytes(&bytes)
+    }
+
+    /// Transcribes 16 kHz mono WAV bytes with the first model Hex has ready.
+    pub fn transcribe_bytes(&self, wav: &[u8]) -> Result<String, String> {
+        let bytes = whole(wav.to_vec());
         let agent = net_trust::build_agent(net_trust::agent_config_for(&self.base).timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build());
         let mut resp = agent.get(format!("{}/models", self.base)).header("Authorization", &format!("Bearer {}", self.token)).call().map_err(|_| NOT_RUNNING.to_owned())?;
         let models: Value = serde_json::from_str(&resp.body_mut().read_to_string().unwrap_or_default()).unwrap_or(Value::Null);

@@ -178,9 +178,10 @@ pub(crate) fn bump_contribution(kind: ContributionKind, slot: Option<SlotName>) 
 
 fn slot_mask(at: SlotName) -> u8 {
     match at {
+        SlotName::ComposerTrailing => MASK_COMPOSER,
         SlotName::SessionPanelEnd | SlotName::SessionPanelNew | SlotName::SessionPanelNewList => MASK_PANELS,
         SlotName::SidebarHeader | SlotName::SidebarFooter | SlotName::SidebarSection => MASK_SIDEBAR,
-        SlotName::SessionMessageFooter => MASK_SESSION,
+        SlotName::SessionMessageFooter | SlotName::SessionMessageActions => MASK_SESSION,
         SlotName::SessionHeader => MASK_HEADER,
         SlotName::HomeMain | SlotName::NewSessionComposerAfter => MASK_PAGE_SLOTS,
         SlotName::WindowBottom | SlotName::WindowRight | SlotName::WindowOverlay => MASK_WINDOW_SLOTS,
@@ -232,11 +233,12 @@ pub(crate) fn window_slots_epoch() -> u64 {
 /// Scoped UI invalidation epoch for a specific [`SlotName`].
 pub(crate) fn slot_scope_epoch(at: SlotName) -> u64 {
     match at {
+        SlotName::ComposerTrailing => scope_epoch(SurfaceScope::Composer),
         SlotName::SessionPanelEnd | SlotName::SessionPanelNew | SlotName::SessionPanelNewList => {
             scope_epoch(SurfaceScope::Panels)
         }
         SlotName::SidebarHeader | SlotName::SidebarFooter | SlotName::SidebarSection => scope_epoch(SurfaceScope::Sidebar),
-        SlotName::SessionMessageFooter => scope_epoch(SurfaceScope::Session),
+        SlotName::SessionMessageFooter | SlotName::SessionMessageActions => scope_epoch(SurfaceScope::Session),
         SlotName::SessionHeader => scope_epoch(SurfaceScope::Header),
         SlotName::HomeMain | SlotName::NewSessionComposerAfter => page_slots_epoch(),
         SlotName::WindowBottom | SlotName::WindowRight | SlotName::WindowOverlay => window_slots_epoch(),
@@ -254,11 +256,11 @@ pub(crate) fn surface_epoch_for_key(surface: &str) -> u64 {
         scope_epoch(SurfaceScope::Panels)
     } else if surface.starts_with("slot:sidebar.") {
         scope_epoch(SurfaceScope::Sidebar)
-    } else if surface.starts_with("slot:session.message.footer:") || surface.starts_with("code:") {
+    } else if surface.starts_with("slot:session.message.footer:") || surface.starts_with("slot:session.message.actions:") || surface.starts_with("code:") {
         scope_epoch(SurfaceScope::Session)
     } else if surface.starts_with("slot:session.header:") {
         scope_epoch(SurfaceScope::Header)
-    } else if surface.starts_with("pill:") {
+    } else if surface.starts_with("pill:") || surface.starts_with("slot:composer.trailing:") {
         scope_epoch(SurfaceScope::Composer)
     } else if surface.starts_with("slot:home.main:") || surface.starts_with("slot:new-session.composer.after:") {
         page_slots_epoch()
@@ -289,10 +291,14 @@ fn plugin_in_scope(c: &plugin::Contribs, scope: SurfaceScope) -> bool {
         SurfaceScope::Session => {
             !c.code_blocks.is_empty()
                 || !c.code_block_actions.is_empty()
-                || c.slots.iter().any(|s| s.spec.at == SlotName::SessionMessageFooter)
+                || c.slots.iter().any(|s| matches!(s.spec.at, SlotName::SessionMessageFooter | SlotName::SessionMessageActions))
         }
         SurfaceScope::Header => c.slots.iter().any(|s| s.spec.at == SlotName::SessionHeader),
-        SurfaceScope::Composer => !c.composer_pills.is_empty() || c.commands.iter().any(|cmd| cmd.spec.slash.is_some()),
+        SurfaceScope::Composer => {
+            !c.composer_pills.is_empty()
+                || c.slots.iter().any(|s| s.spec.at == SlotName::ComposerTrailing)
+                || c.commands.iter().any(|cmd| cmd.spec.slash.is_some())
+        }
     }
 }
 
@@ -304,10 +310,10 @@ fn surface_key_in_scope(key: &str, scope: SurfaceScope) -> bool {
         SurfaceScope::Titlebar => false,
         SurfaceScope::Sidebar => key.starts_with("slot:sidebar."),
         SurfaceScope::Session => {
-            key.starts_with("slot:session.message.footer:") || key.starts_with("code:")
+            key.starts_with("slot:session.message.footer:") || key.starts_with("slot:session.message.actions:") || key.starts_with("code:")
         }
         SurfaceScope::Header => key.starts_with("slot:session.header:"),
-        SurfaceScope::Composer => key.starts_with("pill:"),
+        SurfaceScope::Composer => key.starts_with("pill:") || key.starts_with("slot:composer.trailing:"),
     }
 }
 
@@ -459,6 +465,7 @@ pub fn composer_surfaces_version(app: &App) -> u64 {
         *app.appearance_state.reduced_motion,
     )
         .hash(&mut h);
+    ui::slots::slot_surfaces_version(app, SlotName::ComposerTrailing).hash(&mut h);
     for p in plugins.list.iter() {
         let c = p.half.contribs.borrow();
         let mut has_slash = false;

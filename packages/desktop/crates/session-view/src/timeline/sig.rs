@@ -704,6 +704,7 @@ pub(in super::super) fn turn_tail_ver_hash<S: TimelineHost>(
         .map(|i| super::super::parts::reply_meta_stamp(s, t, i));
     let copied = crate::copied::is_copied_prefixed(s, "copy-", copy_id);
     let footer_ver = s.message_footer_version();
+    let actions_ver = s.message_actions_version();
     let turn_media_ver = (shown && !interrupted && s.transcript_media()).then(|| {
         crate::media::turn::turn_media_stamp(
             s,
@@ -732,6 +733,7 @@ pub(in super::super) fn turn_tail_ver_hash<S: TimelineHost>(
             meta,
             hint,
             footer_ver,
+            actions_ver,
             turn_media_ver,
             working: w,
             knobs: s.knobs(),

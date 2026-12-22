@@ -569,6 +569,21 @@ pub(crate) fn last_reply_text(message: &Message) -> Option<&model::ProseText> {
     last_reply_part(message).map(|(_, text)| text)
 }
 
+/// Plain text of an assistant message's text parts, joined the same way Copy joins them.
+pub(crate) fn assistant_text(message: &Message) -> String {
+    let Message::Assistant(a) = message else {
+        return String::new();
+    };
+    a.parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text.as_cow()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// The footer follows the received reply, even while Drip shows a shorter prefix.
 /// A closed code block's 24 px margin collapses with Copy's 8 (markdown.css:486-488).
 pub(super) fn footer_top(t: &Transcript, reply: Option<usize>, sources: bool) -> f32 {

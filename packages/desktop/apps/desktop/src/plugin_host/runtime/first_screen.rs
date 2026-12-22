@@ -26,7 +26,8 @@
 //!   starts; the composer asks for it as it draws (`surfaces::pill_views`), so it starts at the
 //!   next turn.
 //! - **Home and a draft:** only matching route/chrome slots (`home.main`,
-//!   `new-session.composer.after`, `window.*`, `sidebar.*`) and the every-route items above.
+//!   `new-session.composer.after`, `composer.trailing`, `window.*`, `sidebar.*`) and the
+//!   every-route items above.
 
 use opencode_kit::model::{Message, Part, preview};
 use opencode_plugin_runtime::dormant::{Entry, Record};
@@ -88,7 +89,7 @@ fn slot_entry_shown(app: &App, e: &Entry) -> bool {
     }
     match rune::Tracked::untracked(&app.route) {
         Route::Home | Route::Automations => at == Some("home.main"),
-        Route::Draft(_) => at == Some("new-session.composer.after"),
+        Route::Draft(_) => matches!(at, Some("new-session.composer.after" | "composer.trailing")),
         Route::Session { id: session, .. } => session_slot_at_shown(app, session, at),
     }
 }

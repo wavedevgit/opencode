@@ -1,0 +1,7 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "strict": true
+  },
+  "include": ["../opencode.d.ts", "./*.ts"]
+}

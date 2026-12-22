@@ -13,6 +13,7 @@ pub mod browser_contract;
 pub mod comments;
 pub mod composer_state;
 pub mod diag;
+pub(crate) mod hex;
 mod i18n;
 pub mod images;
 mod net;
@@ -98,6 +99,7 @@ pub fn reap(half: &Half, keep_vm: Option<u64>) {
             match h {
                 Held::Power(id) => power::release(id),
                 Held::Askpass(id) => askpass::close(id),
+                Held::Hex(id) => hex::cancel(id as i64),
             }
         }
     }
@@ -123,6 +125,7 @@ fn check_service_capability(half: &Half, name: &str) -> JsResult<()> {
         "Embeds" | "Browser" => half.require(Capability::Embeds, name),
         "Windows" => half.require(Capability::Windows, name),
         "Terminal" => half.require(Capability::Terminal, name),
+        "Hex" => half.require(Capability::Microphone, name),
         "Updater" => half.require_builtin_tier(name),
         _ => Ok(()),
     }
@@ -173,6 +176,7 @@ pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         "Images" => images::build(ctx, vmx, obj)?,
         "Video" => video::build(ctx, vmx, obj)?,
         "Audio" => audio::build(ctx, vmx, obj)?,
+        "Hex" => hex::build(ctx, vmx, obj)?,
         #[cfg(all(feature = "office", not(target_arch = "wasm32")))]
         "Office" => office::build(ctx, vmx, obj)?,
         "Diff" | "Terminal" | "Composer" => super::native::build(ctx, vmx, name, obj)?,

@@ -1,8 +1,9 @@
 //! Plugin shell slots rendered into Desktop chrome: `window.bottom`, `window.right`, `window.overlay`,
 //! `session.header`, `session.location.menu`, `session.panel.*`, `home.main`,
-//! `new-session.composer.after`, `session.message.footer`, `session.message.menu`,
-//! `sidebar.section`, `sidebar.header`, and `sidebar.footer`, plus dependency-memoized `titlebar_items` and
-//! `composer_pills`. Every slot goes through [`surfaces::render_opt_lazy`](super::surfaces::render_opt_lazy),
+//! `new-session.composer.after`, `composer.trailing`, `session.message.footer`,
+//! `session.message.actions`, `session.message.menu`, `sidebar.section`, `sidebar.header`, and
+//! `sidebar.footer`, plus dependency-memoized `titlebar_items` and `composer_pills`. Every slot
+//! goes through [`surfaces::render_opt_lazy`](super::surfaces::render_opt_lazy),
 //! so idle frames enter zero JS VMs and construct zero `Data::Map` props on memo hits.
 
 use std::borrow::Cow;
@@ -122,19 +123,27 @@ pub(crate) fn slot_surfaces_version(app: &App, at: SlotName) -> u64 {
     })
 }
 
-/// Scoped memo version for `session.message.footer` rows: `0` when no plugin registers that slot
-/// (so finished timeline footers stay cached), otherwise hashes only the contributing plugins,
-/// their recorded `slot:session.message.footer:*` `cx::Dep`s, `SurfaceScope::Session` epoch,
-/// locale, reduced-motion state, and footer tooltips.
+/// Scoped memo version for `session.message.actions` rows: `0` when no plugin registers that
+/// slot, otherwise hashes only the contributing plugins, their recorded
+/// `slot:session.message.actions:*` `cx::Dep`s, `SurfaceScope::Session` epoch, locale,
+/// reduced-motion state, and slot tooltips.
+pub fn message_actions_version(app: &App) -> u64 {
+    surface_version_for_slot(app, SlotName::SessionMessageActions, "slot:session.message.actions:")
+}
+
 pub fn message_footer_version(app: &App) -> u64 {
+    surface_version_for_slot(app, SlotName::SessionMessageFooter, "slot:session.message.footer:")
+}
+
+fn surface_version_for_slot(app: &App, at: SlotName, prefix: &str) -> u64 {
     let plugins = rune::Tracked::untracked(&app.plugins);
     let mut any = false;
     let mut h = std::hash::DefaultHasher::new();
     for (_, p) in plugins.listed() {
-        if p.half.contribs.borrow().slots.iter().any(|s| s.spec.at == SlotName::SessionMessageFooter) {
+        if p.half.contribs.borrow().slots.iter().any(|s| s.spec.at == at) {
             any = true;
             (p.half.id.as_ref(), p.running(), p.half.adopted_vm.get(), p.half.surface_version(p.script())).hash(&mut h);
-            for (key, deps) in p.half.reads.borrow().iter().filter(|(k, _)| k.starts_with("slot:session.message.footer:")) {
+            for (key, deps) in p.half.reads.borrow().iter().filter(|(k, _)| k.starts_with(prefix)) {
                 key.hash(&mut h);
                 for dep in deps {
                     hash_dep_scoped(app, plugins, dep, &mut h);
@@ -147,7 +156,7 @@ pub fn message_footer_version(app: &App) -> u64 {
     }
     (scope_epoch(SurfaceScope::Session), opencode_i18n::locale().id()).hash(&mut h);
     (*app.appearance_state.reduced_motion).hash(&mut h);
-    super::tooltip::slot_version(app, "slot:session.message.footer:").hash(&mut h);
+    super::tooltip::slot_version(app, prefix).hash(&mut h);
     h.finish().max(1)
 }
 
@@ -311,6 +320,53 @@ pub fn draft_composer_after_slots(app: &App, p: &Pal) -> Vec<El> {
     context_slots(app, p, SlotName::NewSessionComposerAfter)
 }
 
+/// Routed session `(sessionId, directory)` for composer chrome, read untracked so the toolbar
+/// hashes it without subscribing to tracked session/tab state.
+pub(crate) fn composer_trailing_context(app: &App) -> (Option<&str>, Option<&str>) {
+    let live = matches!(*rune::Tracked::untracked(&app.source), crate::Source::Live { .. });
+    let active = app.checkout.active_untracked();
+    match rune::Tracked::untracked(&app.route) {
+        Route::Session { server, id } => {
+            let dir = (!live || crate::servers::runtime::same_peer_key(server, active))
+                .then(|| app.session_untracked(id).map(|s| s.directory.as_str()).filter(|d| !d.is_empty()))
+                .flatten()
+                .or_else(|| {
+                    rune::Tracked::untracked(&app.tabs)
+                        .iter()
+                        .find(|t| {
+                            !t.is_draft()
+                                && crate::servers::runtime::same_peer_key(&t.server, server)
+                                && t.id == *id
+                        })
+                        .map(|t| t.directory.as_str())
+                        .filter(|d| !d.is_empty())
+                });
+            (Some(id.as_str()), dir)
+        }
+        Route::Draft(tab_id) => (
+            None,
+            rune::Tracked::untracked(&app.tabs)
+                .iter()
+                .find(|t| t.is_draft() && t.id == *tab_id)
+                .map(|t| t.directory.as_str())
+                .filter(|d| !d.is_empty()),
+        ),
+        Route::Home | Route::Automations => (None, None),
+    }
+}
+
+/// Plugins' `composer.trailing` controls immediately before the composer submit button.
+pub fn composer_trailing_slots(app: &App, p: &Pal) -> Vec<El> {
+    let Some(found) = some_slots(app, SlotName::ComposerTrailing.as_str()) else { return Vec::new() };
+    let (sid, dir) = composer_trailing_context(app);
+    let (srv, dir_ref) = (norm_opt_str(sid), norm_opt_str(dir));
+    let ph = hash_of(&(srv, dir_ref));
+    render_ordered(app, p, found, |id| match srv {
+        Some(session) => format!("slot:composer.trailing:{id}:{session}"),
+        None => format!("slot:composer.trailing:{id}"),
+    }, ph, || map([("sessionId", opt_str(srv)), ("directory", opt_str(dir_ref))]))
+}
+
 /// Plugins' `session.message.footer` slot content beneath an assistant turn in the timeline.
 pub fn message_footer_slots(app: &App, p: &Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<El> {
     let Some(found) = some_slots(app, SlotName::SessionMessageFooter.as_str()) else { return Vec::new() };
@@ -343,6 +399,19 @@ pub fn message_footer_slots(app: &App, p: &Pal, info: &session_view::timeline::M
             ("cost", Data::Number(info.cost)),
             ("steps", Data::Integer(i64::from(info.steps))),
             ("completed", Data::Bool(info.completed)),
+        ])
+    })
+}
+
+/// Plugin actions beside an assistant reply's Copy button (`session.message.actions`).
+pub fn message_action_slots(app: &App, p: &Pal, session: &str, id: &str, text: &str) -> Vec<El> {
+    let Some(found) = some_slots(app, SlotName::SessionMessageActions.as_str()) else { return Vec::new() };
+    let ph = hash_of(&(session, id, text));
+    render_ordered(app, p, found, |sid| format!("slot:session.message.actions:{sid}:{session}:{id}"), ph, || {
+        map([
+            ("sessionId", Data::String(session.to_owned())),
+            ("messageId", Data::String(id.to_owned())),
+            ("text", Data::String(text.to_owned())),
         ])
     })
 }

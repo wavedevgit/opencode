@@ -259,6 +259,8 @@ fn visit_visible_diff_sessions(s: &App, mut visit: impl FnMut(&str) -> bool) -> 
                 !settings_open && on_home
             } else if surface.starts_with("slot:new-session.composer.after:") {
                 !settings_open && on_draft
+            } else if surface.starts_with("slot:composer.trailing:") {
+                !settings_open && super::feature::surface_key_session(surface, &contribs).map_or(on_draft, is_active_sid)
             } else if surface.starts_with("slot:session.message.menu:") {
                 popup_open && session_active()
             } else if surface.starts_with("slot:session.") {

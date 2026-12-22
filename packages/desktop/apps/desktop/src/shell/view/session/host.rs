@@ -705,6 +705,12 @@ impl session_view::TimelineHost for App {
     fn turn_tail_extra_version(&self, session: &str) -> Option<(&str, u64)> {
         state::turn_tail_extra_version(self, session)
     }
+    fn message_actions(&self, p: &palette::Pal, session: &str, id: &str, text: &str) -> Vec<rune::El> {
+        plugin_host::message_action_slots(self, p, session, id, text)
+    }
+    fn message_actions_version(&self) -> u64 {
+        plugin_host::message_actions_version(self)
+    }
     fn message_footer(&self, p: &palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
         plugin_host::message_footer_slots(self, p, info)
     }

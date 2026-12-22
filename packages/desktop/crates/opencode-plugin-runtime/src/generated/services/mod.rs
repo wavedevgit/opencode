@@ -45,6 +45,7 @@ pub mod askpass;
 pub mod images;
 pub mod video;
 pub mod audio;
+pub mod hex;
 pub mod i18n;
 pub mod web_socket;
 pub mod plugins;

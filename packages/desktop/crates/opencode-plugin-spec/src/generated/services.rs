@@ -586,6 +586,20 @@ pub static AUDIO_SERVICE: ServiceSpec = ServiceSpec {
     signals: &[],
 };
 
+/// Static contract descriptor for the `Hex` service.
+pub static HEX_SERVICE: ServiceSpec = ServiceSpec {
+    name: "Hex",
+    halves: &[Half::Window],
+    fields: &[],
+    methods: &[
+        MethodSpec { name: "TranscribeAsync", yields: true, halves: &[], params: &[ParamSpec { name: "wav", ty: "buffer | string", optional: false }], ret: "string" },
+        MethodSpec { name: "StartCaptureAsync", yields: true, halves: &[], params: &[], ret: "integer" },
+        MethodSpec { name: "FinishCaptureAsync", yields: true, halves: &[], params: &[ParamSpec { name: "id", ty: "integer", optional: false }], ret: "string" },
+        MethodSpec { name: "CancelCapture", yields: false, halves: &[], params: &[ParamSpec { name: "id", ty: "integer", optional: false }], ret: "()" },
+    ],
+    signals: &[],
+};
+
 /// Static contract descriptor for the `I18n` service.
 pub static I18N_SERVICE: ServiceSpec = ServiceSpec {
     name: "I18n",
@@ -752,6 +766,7 @@ impl ServiceName {
             Self::Images => &IMAGES_SERVICE,
             Self::Video => &VIDEO_SERVICE,
             Self::Audio => &AUDIO_SERVICE,
+            Self::Hex => &HEX_SERVICE,
             Self::I18n => &I18N_SERVICE,
             Self::WebSocket => &WEB_SOCKET_SERVICE,
             Self::Plugins => &PLUGINS_SERVICE,
@@ -829,6 +844,7 @@ impl ServiceName {
                 Half::App => &[],
             },
             Self::Audio => &[],
+            Self::Hex => &[],
             Self::I18n => &["Changed"],
             Self::WebSocket => &[],
             Self::Plugins => &[],
@@ -890,6 +906,7 @@ impl ServiceName {
             Self::Images => &[],
             Self::Video => &[],
             Self::Audio => &[],
+            Self::Hex => &[],
             Self::I18n => &[],
             Self::WebSocket => &[],
             Self::Plugins => &[],

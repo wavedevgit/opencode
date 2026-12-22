@@ -1,4 +1,4 @@
-# OpenCode plugin API reference (contract 1.21)
+# OpenCode plugin API reference (contract 1.23)
 
 > Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit. For a walkthrough, read [Writing a plugin](writing-a-plugin.md).
 
@@ -6,7 +6,7 @@ Contents: [Versioning](#versioning) · [Modules and globals](#modules-and-global
 
 ## Versioning
 
-Contract versions are `MAJOR.MINOR`. This is contract `1.21`.
+Contract versions are `MAJOR.MINOR`. This is contract `1.23`.
 
 - A plugin names the contract it targets in plugin.toml: `contract = "1.0"`.
 - Minor versions (1.1, 1.2, …) only add: new optional properties on `ui.*` nodes and specs, new semantic tokens (each with a 1.0 fallback token), new services, methods, signals, contribution kinds and enum values. A plugin that targets 1.0 runs unchanged on every 1.x host.
@@ -70,7 +70,7 @@ What a plugin half's setup function receives.
 | `CreateEditor` | `(initial?: string) => Editor` | A host-owned text field's content. The n-th editor a setup creates is the same field after a hot reload. |
 | `BindHotState` | `(save: () => any, load: (state: any) => void) => void` | Carries plain data across a hot reload: the host calls `save` on the old code and `load` on the new. |
 | `services` | `WindowServices` | Lazy host services map for destructuring (`const { Server, I18n } = ctx.services`). |
-| `GetService` | `(name) => <Name>Service` | One of: [`Sessions`](#sessions), [`Models`](#models), [`Server`](#server), [`Servers`](#servers), [`Http`](#http), [`Process`](#process), [`Store`](#store), [`Contracts`](#contracts), [`Console`](#console), [`Toast`](#toast), [`Popover`](#popover), [`Dialog`](#dialog), [`Tabs`](#tabs), [`Menu`](#menu), [`Layout`](#layout), [`Links`](#links), [`Commands`](#commands), [`Theme`](#theme), [`App`](#app), [`System`](#system), [`Notifications`](#notifications), [`Workspace`](#workspace), [`Diff`](#diff), [`Terminal`](#terminal), [`Browser`](#browser), [`Composer`](#composer), [`Office`](#office), [`Updater`](#updater), [`Diagnostics`](#diagnostics), [`Power`](#power), [`Qr`](#qr), [`Images`](#images), [`Video`](#video), [`Audio`](#audio), [`I18n`](#i18n), [`WebSocket`](#websocket), [`Plugins`](#plugins), [`Embeds`](#embeds), [`Windows`](#windows), [`Timeline`](#timeline), [`Comments`](#comments), [`Secrets`](#secrets). |
+| `GetService` | `(name) => <Name>Service` | One of: [`Sessions`](#sessions), [`Models`](#models), [`Server`](#server), [`Servers`](#servers), [`Http`](#http), [`Process`](#process), [`Store`](#store), [`Contracts`](#contracts), [`Console`](#console), [`Toast`](#toast), [`Popover`](#popover), [`Dialog`](#dialog), [`Tabs`](#tabs), [`Menu`](#menu), [`Layout`](#layout), [`Links`](#links), [`Commands`](#commands), [`Theme`](#theme), [`App`](#app), [`System`](#system), [`Notifications`](#notifications), [`Workspace`](#workspace), [`Diff`](#diff), [`Terminal`](#terminal), [`Browser`](#browser), [`Composer`](#composer), [`Office`](#office), [`Updater`](#updater), [`Diagnostics`](#diagnostics), [`Power`](#power), [`Qr`](#qr), [`Images`](#images), [`Video`](#video), [`Audio`](#audio), [`Hex`](#hex), [`I18n`](#i18n), [`WebSocket`](#websocket), [`Plugins`](#plugins), [`Embeds`](#embeds), [`Windows`](#windows), [`Timeline`](#timeline), [`Comments`](#comments), [`Secrets`](#secrets). |
 | `AddCommand` | `(spec: CommandSpec) => Contribution` | Adds a command to the palette, its keybind and its slash command. |
 | `AddPanel` | `(spec: PanelSpec) => Contribution` | Adds a panel: tabs in the session's side region. |
 | `AddSetting` | `(spec: SettingSpec) => Contribution` | Adds a row to Settings › Plugins. |
@@ -644,6 +644,17 @@ Bidirectional audio: clip and in-memory buffer playback, cross-platform system T
 | `.ListInputDevicesAsync` | `() => Promise<AudioInputDevice[]>` | Lists available microphone input devices (empty on web builds). Async (`Promise`). Since 1.15. |
 | `.StartCaptureAsync` | `(opts?: AudioCaptureOptions) => Promise<AudioCaptureHandle \| null>` | Starts supervised microphone capture and returns a capture handle, or `null \| undefined` when unavailable. Async (`Promise`). Since 1.15. |
 
+### Hex
+
+Hex speech-to-text: records through the local Hex app's capture API and transcribes captured WAV audio with its model. Halves: window. Since 1.22.
+
+| Member | Type | Description |
+|---|---|---|
+| `.TranscribeAsync` | `(wav: Uint8Array \| string) => Promise<string>` | Transcribes 16 kHz mono WAV audio bytes with the first model Hex has ready. Rejects when Hex isn't running, has no model ready, or transcription fails. Async (`Promise`). Since 1.22. |
+| `.StartCaptureAsync` | `() => Promise<number>` | Starts a microphone capture through Hex, using the microphone chosen in Hex. Resolves with the capture id once Hex is listening. Rejects when Hex isn't running, has no model ready, or the microphone can't start. Async (`Promise`). Since 1.23. |
+| `.FinishCaptureAsync` | `(id: number) => Promise<string>` | Stops capture `id` and resolves with its transcript, or an empty string when nothing was heard. Rejects when the capture isn't active or Hex can't finish it. Async (`Promise`). Since 1.23. |
+| `.CancelCapture` | `(id: number) => void` | Stops and discards capture `id` without transcribing it. Does nothing when the capture already ended. Since 1.23. |
+
 ### I18n
 
 The plugin's own messages in the interface language, and numbers, dates and lists written the way the app writes them. A plugin's catalogs are `locales/<id>.json` in its folder: flat objects of message keys, the app's format. Halves: window, app.
@@ -1028,7 +1039,9 @@ A fixed place in the app's shell that a slot fills.
 | `"session.panel.new.list"` | Below the launchers of the side panel's New tab view, before Recently closed. |
 | `"home.main"` | Rendered in the Home view above the session list. Receives `{ server?, directory? }`. Since 1.14. |
 | `"new-session.composer.after"` | Rendered directly below the new-session (draft) composer. Receives `{ server?, directory? }`. Since 1.14. |
+| `"composer.trailing"` | Rendered in the composer toolbar immediately before the submit button. Receives `{ sessionId?, directory? }`. Since 1.23. |
 | `"session.message.footer"` | Rendered beneath each assistant turn in the session timeline. Receives `{ sessionId, messageId, model?, provider?, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, cost, steps, completed }`. Since 1.14. |
+| `"session.message.actions"` | Rendered beside the assistant reply's Copy action in the session timeline. Receives `{ sessionId, messageId, text }`, where `messageId` is the final assistant message of the reply. Since 1.22. |
 | `"session.message.menu"` | Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`. Since 1.14. |
 | `"sidebar.section"` | Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`. Since 1.14. |
 | `"sidebar.header"` | Compact action area in the left navigation sidebar header. Receives `{ server?, directory? }`. Since 1.15. |
@@ -1827,7 +1840,7 @@ A privileged host capability a plugin requests in `plugin.toml` (`capabilities =
 | `"secrets"` | Read, write, and delete credentials in the OS keychain (`Secrets`). Since 1.20. |
 | `"embeds"` | Create and control embedded web views and browser tabs (`Embeds`, `Browser`, `Contracts.Use("browser")`). Since 1.20. |
 | `"windows"` | Register and control auxiliary plugin windows (`ctx.AddWindow`, `Windows`). Since 1.20. |
-| `"microphone"` | Capture audio from the system microphone (`Audio.StartCaptureAsync`). Since 1.20. |
+| `"microphone"` | Capture audio from the system microphone (`Audio.StartCaptureAsync`) and record or transcribe it with Hex (`Hex`). Since 1.20. |
 | `"clipboard-read"` | Read content from the system clipboard (`System.ClipboardImageAsync`). Since 1.20. |
 | `"power"` | Prevent the display or system from sleeping (`Power`). Since 1.20. |
 
@@ -4333,7 +4346,7 @@ What a slot's render receives.
 | `height` | `number \| undefined` | `window.bottom` and `window.right` slots: the available height in points. Since 1.17. |
 | `focusToken` | `number \| undefined` | New tab slots: incremented when the user explicitly asked for this New tab, so its first field takes focus once. |
 | `server` | `string \| undefined` | Home, draft, sidebar, and overlay slots: the active server key. Since 1.14. |
-| `messageId` | `string \| undefined` | `session.message.footer` and `session.message.menu`: the message id. Since 1.14. |
+| `messageId` | `string \| undefined` | `session.message.footer`, `session.message.actions`, and `session.message.menu`: the message id. Since 1.14. |
 | `model` | `string \| undefined` | `session.message.footer`: the model id that produced the turn. Since 1.14. |
 | `provider` | `string \| undefined` | `session.message.footer`: the provider id that produced the turn. Since 1.14. |
 | `inputTokens` | `number \| undefined` | `session.message.footer`: input tokens consumed by the turn. Since 1.14. |
@@ -4345,7 +4358,7 @@ What a slot's render receives.
 | `steps` | `number \| undefined` | `session.message.footer`: number of assistant steps in the turn. Since 1.14. |
 | `completed` | `boolean \| undefined` | `session.message.footer`: true when the turn has finished. Since 1.14. |
 | `role` | `string \| undefined` | `session.message.menu`: the message role (`"user"` or `"assistant"`). Since 1.14. |
-| `text` | `string \| undefined` | `session.message.menu`: the message's plain text body. Since 1.14. |
+| `text` | `string \| undefined` | `session.message.menu` and `session.message.actions`: the message's plain text body. Since 1.14. |
 
 ### SlotSpec
 
