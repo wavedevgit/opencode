@@ -14,6 +14,8 @@ use opencode_feature_settings::pages::acp_harnesses::{
 };
 use opencode_kernel::{AppFeedback as _, KernelBuilder, Slot};
 use opencode_kit::client::Server;
+#[cfg(not(target_arch = "wasm32"))]
+use opencode_kit::model::{PluginInfo, PluginSource, PluginState};
 use opencode_kit::servers::ServerKey;
 use rune::Tx;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,6 +29,10 @@ const RPC_STATUS_PATH: &str = "/api/rpc/acp-harnesses/status";
 const RPC_SET_CONFIG_PATH: &str = "/api/rpc/acp-harnesses/setConfig";
 #[cfg(not(target_arch = "wasm32"))]
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(target_arch = "wasm32"))]
+const LOAD_RETRIES: usize = 5;
+#[cfg(not(target_arch = "wasm32"))]
+const LOAD_RETRY_DELAY: Duration = Duration::from_millis(800);
 
 #[derive(Default)]
 struct ServerEntry {
@@ -223,9 +229,94 @@ fn apply_save_result(
     }
 }
 
+/// Why the plugin's RPC gave no usable answer.
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_status_value(val: &Value) -> Option<AcpHarnessesState> {
-    let data = val.get("data").unwrap_or(val);
+#[derive(Debug, PartialEq, Eq)]
+enum RpcFailure {
+    NotConnected,
+    Unreachable(String),
+    /// The plugin isn't installed, or a cold server is still loading it.
+    NotLoaded,
+    Failed(String),
+}
+
+/// Calls the plugin's RPC. The server wraps both directions: `{ "input": … }` in, `{ "output": … }` out
+/// (`packages/protocol/src/groups/rpc.ts`).
+#[cfg(not(target_arch = "wasm32"))]
+fn call(client: Option<&Server>, path: &str, input: &Value) -> Result<AcpHarnessesState, RpcFailure> {
+    let Some(srv) = client else {
+        return Err(RpcFailure::NotConnected);
+    };
+    let (status, body, text) = opencode_kit::async_task::block_on_fast(srv.plugin_request(
+        "POST",
+        path,
+        Some(json!({ "input": input })),
+        None,
+        &[],
+        Some(RPC_TIMEOUT),
+    ))
+    .map_err(RpcFailure::Unreachable)?;
+    read_response(status, body.as_ref(), &text)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_response(status: u16, body: Option<&Value>, text: &str) -> Result<AcpHarnessesState, RpcFailure> {
+    if (200..300).contains(&status) {
+        return body
+            .and_then(|val| val.get("output"))
+            .and_then(parse_status_value)
+            .ok_or_else(|| RpcFailure::Failed("The server sent an unexpected answer.".to_owned()));
+    }
+    let field = |name: &str| body.and_then(|val| val.get(name)).and_then(Value::as_str);
+    if status == 404 || field("type") == Some("rpc.unavailable") {
+        return Err(RpcFailure::NotLoaded);
+    }
+    let detail = field("message").unwrap_or(text).trim();
+    if detail.is_empty() || detail.len() > 240 || detail.starts_with('<') {
+        return Err(RpcFailure::Failed(format!("The server answered with HTTP {status}.")));
+    }
+    Err(RpcFailure::Failed(detail.to_owned()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_harness_plugin(plugin: &PluginInfo) -> bool {
+    let named = |value: &str| value.contains("acp-harnesses");
+    plugin.id.as_deref().is_some_and(named)
+        || matches!(&plugin.source, PluginSource::Local { path } if named(path))
+}
+
+/// What to tell the user about a failure, naming the actual problem instead of always asking to install.
+#[cfg(not(target_arch = "wasm32"))]
+fn explain(client: Option<&Server>, failure: RpcFailure) -> String {
+    match failure {
+        RpcFailure::NotConnected => "This server is not connected.".to_owned(),
+        RpcFailure::Unreachable(detail) => format!("Could not reach this server: {detail}"),
+        RpcFailure::Failed(detail) => format!("The external coding agents plugin reported a problem: {detail}"),
+        RpcFailure::NotLoaded => {
+            let plugins = client
+                .and_then(|srv| opencode_kit::async_task::block_on_fast(srv.list_plugins(None)).ok())
+                .and_then(|endpoint| endpoint.into_option());
+            match plugins {
+                Some(list) if list.iter().any(is_harness_plugin) => {
+                    // The installer writes two copies and the server refuses the second, so that error says nothing.
+                    let error = list.iter().filter(|p| is_harness_plugin(p)).find_map(|p| match &p.state {
+                        PluginState::Failed { error, .. } if !error.contains("Duplicate plugin") => Some(error),
+                        _ => None,
+                    });
+                    if let Some(error) = error {
+                        return format!("The external coding agents plugin could not start on this server: {error}");
+                    }
+                    "The external coding agents plugin is installed on this server but has not started. Restart OpenCode on the server, then check again.".to_owned()
+                }
+                Some(_) => "Install the enhancement plugins on this server to manage external coding agents.".to_owned(),
+                None => "Could not check which plugins this server has. Update OpenCode on the server, then check again.".to_owned(),
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_status_value(data: &Value) -> Option<AcpHarnessesState> {
     let raw_harnesses = data.get("harnesses").and_then(Value::as_array)?;
     let mut harnesses = Vec::with_capacity(raw_harnesses.len());
     for item in raw_harnesses {
@@ -249,20 +340,19 @@ fn parse_status_value(val: &Value) -> Option<AcpHarnessesState> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_status(client: Option<&Server>, is_local: bool) -> AcpHarnessesState {
-    if let Some(srv) = client
-        && let Ok((status, Some(val), _)) = opencode_kit::async_task::block_on_fast(srv.plugin_request(
-            "POST",
-            RPC_STATUS_PATH,
-            Some(json!({})),
-            None,
-            &[],
-            Some(RPC_TIMEOUT),
-        ))
-        && (200..300).contains(&status)
-        && let Some(parsed) = parse_status_value(&val)
-    {
-        return parsed;
+    // Servers load plugins in the background and answer "unavailable" until then, so a cold one gets a few tries.
+    let mut result = call(client, RPC_STATUS_PATH, &json!({}));
+    for _ in 0..LOAD_RETRIES {
+        if is_local || result != Err(RpcFailure::NotLoaded) {
+            break;
+        }
+        std::thread::sleep(LOAD_RETRY_DELAY);
+        result = call(client, RPC_STATUS_PATH, &json!({}));
     }
+    let failure = match result {
+        Ok(state) => return state,
+        Err(failure) => failure,
+    };
 
     if is_local {
         return probe_local_fallback();
@@ -273,7 +363,7 @@ fn fetch_status(client: Option<&Server>, is_local: bool) -> AcpHarnessesState {
         saving: false,
         browser_mode: AcpBrowserMode::Core,
         harnesses: default_harnesses(),
-        error: Some("Install the enhancement plugins on this server to manage external coding agents.".to_owned()),
+        error: Some(explain(client, failure)),
     }
 }
 
@@ -285,26 +375,16 @@ fn save_config(
     toggle: Option<(&str, bool)>,
     browser_mode: Option<AcpBrowserMode>,
 ) -> Result<AcpHarnessesState, String> {
-    if let Some(srv) = client
-        && let Ok((status, Some(val), _)) = opencode_kit::async_task::block_on_fast(srv.plugin_request(
-            "POST",
-            RPC_SET_CONFIG_PATH,
-            Some(payload),
-            None,
-            &[],
-            Some(RPC_TIMEOUT),
-        ))
-        && (200..300).contains(&status)
-        && let Some(parsed) = parse_status_value(&val)
-    {
-        return Ok(parsed);
-    }
+    let failure = match call(client, RPC_SET_CONFIG_PATH, &payload) {
+        Ok(state) => return Ok(state),
+        Err(failure) => failure,
+    };
 
     if is_local {
         return save_local_fallback(toggle, browser_mode);
     }
 
-    Err("The external coding agents plugin is not active on this server yet.".to_owned())
+    Err(explain(client, failure))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

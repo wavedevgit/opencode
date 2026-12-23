@@ -379,6 +379,9 @@ fn install_target(s: &mut App, target: TargetServer) {
                     }
                     slot.revision = slot.revision.wrapping_add(1);
                 }
+                if install_res.is_ok() {
+                    super::acp_harnesses::refresh_one(s, &key);
+                }
                 let display_name = if name.trim().is_empty() { "This computer" } else { name.as_str() };
                 match install_res {
                     Ok(label) => {
