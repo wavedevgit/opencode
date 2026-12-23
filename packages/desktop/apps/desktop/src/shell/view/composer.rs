@@ -74,7 +74,8 @@ fn composer_on_change_guards(s: &App) -> (u64, u64, u64, u64, u64, u64, u64) {
     let slots = &s.kernel.slots;
     (
         dock::dictation_stamp(s),
-        crate::plugin_host::services::composer_state::ghost_version(s),
+        crate::plugin_host::services::composer_state::ghost_version(s)
+            .wrapping_add(crate::agent_suggestion::version(s)),
         slots.version(&crate::tab_hints::TAB_HINTS),
         slots.version(&crate::add_menu::ADD_MENU),
         slots.version(&crate::quote::QUOTE),
@@ -432,7 +433,11 @@ impl ComposerHost for App {
         }
     }
     fn composer_ghost_text(&self) -> Option<(&str, &str)> {
-        crate::plugin_host::services::composer_state::active_ghost_text(self)
+        // An agent's suggestion only stands in for the placeholder; a plugin's own text comes first.
+        crate::plugin_host::services::composer_state::active_ghost_text(self).or_else(|| {
+            let text = crate::agent_suggestion::shown(self)?;
+            self.composer.text.is_empty().then_some((text, "suggestion"))
+        })
     }
     fn composer_shell_mode(&self) -> bool {
         self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()
@@ -584,6 +589,7 @@ impl App {
             return true;
         }
         if self.suggest_key(ev, tx)
+            || crate::agent_suggestion::key(self, ev, tx)
             || crate::escape::secret(self, ev, tx)
             // Match the window handler: cancel recording before shell exit, edit cancel or Stop.
             || (ev.key == Key::Escape && crate::dictation::is_active(self) && crate::dictation::key(self, ev, tx))

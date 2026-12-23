@@ -333,9 +333,10 @@ fn composer_body_hash(s: &App, p: &Pal, pending_stamp: u64, chrome_stamp: u64) -
     let badge_stamp = (!presets)
         .then(|| model_badge_stamp_for(s, &selected.model.provider, &selected.model.id))
         .flatten();
-    let ghost_ver = crate::plugin_host::services::composer_state::ghost_version(s);
+    let suggestion_ver = crate::agent_suggestion::version(s);
+    let ghost_ver = crate::plugin_host::services::composer_state::ghost_version(s).wrapping_add(suggestion_ver);
     let ghost_active = (ghost_ver != 0)
-        .then(|| crate::plugin_host::services::composer_state::active_ghost_text(s));
+        .then(|| session_view::composer::ComposerHost::composer_ghost_text(s));
     let add_menu = s.kernel.slots.untracked(&crate::add_menu::ADD_MENU);
     let shell_mode = add_menu.shell();
     let add_menu_open = add_menu.open();

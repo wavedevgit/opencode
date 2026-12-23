@@ -423,6 +423,9 @@ impl App {
         }
         changed |=
             crate::go_limit::on_event(self, ty, sid, data, &done.deleted, done.selected.is_some());
+        if ty == "session.execution.succeeded" && !sid.is_empty() {
+            crate::agent_suggestion::on_ended(self, sid);
+        }
         if !sid.is_empty() {
             match ty {
                 "session.execution.started"
@@ -505,6 +508,7 @@ impl App {
                 }
             }
             "session.execution.started" if !sid.is_empty() => {
+                crate::agent_suggestion::on_started(self, sid);
                 let srv = servers::runtime::active(self).clone();
                 crate::surfaces::browser::rpc::on_execution_started(self, &srv, sid);
             }

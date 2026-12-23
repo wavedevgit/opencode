@@ -1,4 +1,5 @@
 pub mod add_selection;
+pub mod agent_suggestion;
 pub mod attachments;
 pub mod auto_resume;
 pub mod dictation;

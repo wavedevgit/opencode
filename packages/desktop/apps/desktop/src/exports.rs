@@ -25,7 +25,7 @@ pub(crate) use crate::shell::{
 #[allow(unused_imports)]
 pub(crate) use crate::session::{
     composer::{
-        add_selection, attachments, auto_resume, dictation, dropzone, free_limit, go_limit, line_comments, location_missing, mentions, pickers,
+        add_selection, agent_suggestion, attachments, auto_resume, dictation, dropzone, free_limit, go_limit, line_comments, location_missing, mentions, pickers,
         pill_menu, prompt_history, quote, quote::cards as quote_cards, slash, suggestions, undo,
     },
     events,

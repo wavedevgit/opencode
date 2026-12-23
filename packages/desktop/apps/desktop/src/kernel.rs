@@ -17,7 +17,6 @@ impl App {
             crate::Source::Fixture => None,
         }
     }
-
     pub(crate) fn live_server_cloned(&self) -> Option<opencode_kit::client::Server> {
         self.live_server_ref().cloned()
     }
@@ -241,6 +240,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::dictation::DictationFeature);
     b.with_feature(&crate::files::FilesFeature);
     b.with_feature(&crate::find::FindFeature);
+    b.with_feature(&crate::agent_suggestion::AgentSuggestionFeature);
     b.with_feature(&crate::auto_resume::AutoResumeFeature);
     b.with_feature(&crate::free_limit::FreeLimitFeature);
     b.with_feature(&crate::go_limit::GoLimitFeature);
