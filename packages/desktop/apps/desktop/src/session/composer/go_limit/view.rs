@@ -193,7 +193,8 @@ pub(crate) fn tray(s: &App, p: &Pal, session_id: &str) -> Option<El> {
 
     let mut actions = row().key("session-go-limit-actions").center_y().gap(4.0).children(action_els);
     if current.next.is_some() {
-        actions = actions.flex_wrap().justify_end();
+        // Buttons wider than the card wrap inside it instead of running past its edge.
+        actions = actions.flex_wrap().justify_end().shrink().min_w(0.0);
     }
 
     let frame = row()

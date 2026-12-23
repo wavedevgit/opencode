@@ -1,9 +1,9 @@
 //! Rounded auto-resume bar rendered inside the session composer dock above the prompt textarea.
 
 use opencode_ui::palette::{Pal, kit};
-use opencode_ui::style::{UI, UI_MED, dock_w};
+use opencode_ui::style::{UI, dock_w};
 use opencode_ui::widgets;
-use rune::{Color, El, LocalTime, Tx, el, row, spacer, text};
+use rune::{Color, El, LocalTime, Span, Tx, el, row, text};
 use rune_kit::{ButtonVariant, ControlSize};
 use session_view::composer::composer_fill;
 use session_view::turn_errors::{date_time, short_time};
@@ -180,23 +180,26 @@ fn bar(s: &App, p: &Pal, session_id: &str) -> Option<El> {
         }
     };
 
-    let mut label_row = row()
-        .center_y()
-        .gap(8.0)
+    let bold = lead.len();
+    let full = match detail {
+        Some(detail) => format!("{lead} · {detail}"),
+        None => lead,
+    };
+    // One wrapping text, so a narrow chat breaks the line instead of running it under the button.
+    let message = text(full.clone())
+        .font(UI.features("\"tnum\""))
+        .color(p.muted)
+        .spans(vec![Span::new(0, bold).weight(530.0).color(p.text)])
+        .wrap()
+        .grow(1.0)
         .shrink()
-        .child(status_dot(dot_color))
-        .child(text(lead).font(UI_MED.features("\"tnum\"")).color(p.text));
-
-    if let Some(detail_text) = detail {
-        label_row = label_row
-            .child(text("·").font(UI).color(p.faint))
-            .child(text(detail_text).font(UI.features("\"tnum\"")).color(p.muted));
-    }
+        .min_w(0.0);
 
     Some(
         row()
             .key("session-auto-resume-bar")
             .role("status")
+            .label(full)
             .w_full()
             .max_w(dock_w())
             .mb(8.0)
@@ -207,8 +210,8 @@ fn bar(s: &App, p: &Pal, session_id: &str) -> Option<El> {
             .box_shadow(Pal::ring_in(p.border))
             .center_y()
             .gap(10.0)
-            .child(label_row)
-            .child(spacer())
+            .child(status_dot(dot_color))
+            .child(message)
             .child(action_el),
     )
 }

@@ -702,9 +702,9 @@ pub(in crate::shell::view) fn composer_dock_with(
                 col()
                     .transition(Transition::none()).w_full()
                     .center()
+                    .children((!missing).then(|| crate::auto_resume::dock_bar(s, p)).flatten())
                     .children(go_tray)
                     .children(free_limited.then(|| crate::free_limit::panel(p).mb(8.0)))
-                    .children((!missing).then(|| crate::auto_resume::dock_bar(s, p)).flatten())
             })
         })
     });
