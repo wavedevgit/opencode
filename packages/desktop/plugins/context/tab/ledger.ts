@@ -3,8 +3,8 @@
 // cards never allocate offscreen composite or rounded-clip render passes.
 
 const ui = require("@opencode/ui");
-const palette = require("./palette");
-const analyze = require("./analyze");
+const palette = require("../palette");
+const analyze = require("../analyze");
 const {
     LINE,
     LINE_MED,
@@ -21,7 +21,7 @@ const {
     setHover,
     toggleSelect,
     focusMatches,
-} = require("./tab_shared");
+} = require("./shared");
 
 function buildLedgerCard(env, view, pal, localeId, snap, derived, buckets, innerW, includeFooterRows, sel, hov, hatchImg, openRawModal) {
     const { denom, suppressed, smallSet } = derived;

@@ -1,6 +1,6 @@
 // Shared typography tokens, category metadata, hover state machine, and tiny UI helpers
-// used across the unified Context tab modules (`tab.js`, `tab_charts.js`, `tab_ledger.js`,
-// and `raw_modal.js`).
+// used across the unified Context tab modules (`tab.ts`, `tab/charts.ts`, `tab/ledger.ts`,
+// and `raw_modal.ts`).
 
 const ui = require("@opencode/ui");
 

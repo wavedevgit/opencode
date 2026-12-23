@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rune-i18n.workspace = true
+rune-i18n = { workspace = true, features = ["runtime"] }
 
 # A page fetches the locale it shows (`web.rs`).
 [target.'cfg(target_arch = "wasm32")'.dependencies]

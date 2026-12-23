@@ -1,16 +1,16 @@
 // Unified Context tab in OpenCode v2 / Anomaly design language:
 //   1. Header + full-window ShareBar with 85% auto-compact needle tick
-//   2. Compact proportional Map inside a recessed 3px-padded `surface-1` tray (`tab_charts.js`)
-//   3. Compact temporal strip (`Added` | `Total` | `Cache`) (`tab_charts.js`)
-//   4. Full granular Ledger (`Session` vs `Setup & rules`) (`tab_ledger.js`)
+//   2. Compact proportional Map inside a recessed 3px-padded `surface-1` tray (`tab/charts.ts`)
+//   3. Compact temporal strip (`Added` | `Total` | `Cache`) (`tab/charts.ts`)
+//   4. Full granular Ledger (`Session` vs `Setup & rules`) (`tab/ledger.ts`)
 
 const ui = require("@opencode/ui");
 const palette = require("./palette");
 const sprites = require("./sprites");
 const analyze = require("./analyze");
-const shared = require("./tab_shared");
-const charts = require("./tab_charts");
-const ledger = require("./tab_ledger");
+const shared = require("./tab/shared");
+const charts = require("./tab/charts");
+const ledger = require("./tab/ledger");
 
 const {
     LINE,

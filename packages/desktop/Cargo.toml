@@ -122,14 +122,14 @@ rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850
 rune-text = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e", default-features = false, features = ["text-full"] }
 rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
-rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e", default-features = false }
 procwatch = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
 rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
 rune-mac = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
 rune-perf-monitor = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e", features = ["ui"] }
 rune-register = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
-rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e" }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e", default-features = false }
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "d579d923f850ef7f774a7e2d4b016be5062c138e", default-features = false }
 base64 = "0.23"
 polling = "3.11"
@@ -248,4 +248,3 @@ unwrap_used = "warn"
 let_underscore_must_use = "warn"
 disallowed_methods = "warn"
 undocumented_unsafe_blocks = "warn"
-

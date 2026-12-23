@@ -13,7 +13,9 @@ pub mod model;
 mod rename;
 pub(crate) mod pin_drag;
 mod row;
+#[path = "row/actions.rs"]
 mod row_actions;
+#[path = "row/drag.rs"]
 pub(crate) mod row_drag;
 pub mod source;
 pub(crate) mod subagents;

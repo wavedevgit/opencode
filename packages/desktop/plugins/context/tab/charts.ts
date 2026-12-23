@@ -3,8 +3,8 @@
 // `clip: true` wrappers so the panel flattens into a single main render pass.
 
 const ui = require("@opencode/ui");
-const palette = require("./palette");
-const analyze = require("./analyze");
+const palette = require("../palette");
+const analyze = require("../analyze");
 const {
     SUB,
     SETUP_SET,
@@ -14,7 +14,7 @@ const {
     bump,
     setHover,
     toggleSelect,
-} = require("./tab_shared");
+} = require("./shared");
 
 function modeBtn(view, key, label, active, onPress) {
     return ui.row(
