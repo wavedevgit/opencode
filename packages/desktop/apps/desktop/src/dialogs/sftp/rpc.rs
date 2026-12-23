@@ -248,6 +248,16 @@ pub struct FolderEntry {
     pub bytes: Vec<u8>,
 }
 
+/// Whether a name the server sent stays inside the folder it is joined to. `:` is refused for Windows drive
+/// prefixes (`C:x` replaces the whole path when joined) and alternate data streams.
+fn is_safe_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && !(cfg!(windows) && name.contains(':'))
+}
+
 pub async fn download_folder(srv: &Server, remote_path: &str) -> Result<(String, Vec<FolderEntry>), RpcError> {
     let mut input = Map::new();
     input.insert("remotePath".to_owned(), Value::String(remote_path.to_owned()));
@@ -255,7 +265,7 @@ pub async fn download_folder(srv: &Server, remote_path: &str) -> Result<(String,
     let name = out
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
+        .filter(|s| is_safe_segment(s))
         .unwrap_or("folder")
         .to_owned();
     let arr = out
@@ -266,11 +276,7 @@ pub async fn download_folder(srv: &Server, remote_path: &str) -> Result<(String,
     for item in arr {
         let Some(obj) = item.as_object() else { continue };
         let Some(rel_path) = obj.get("relPath").and_then(Value::as_str) else { continue };
-        if rel_path.is_empty()
-            || rel_path.starts_with('/')
-            || rel_path.starts_with('\\')
-            || rel_path.split(['/', '\\']).any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
+        if !rel_path.split(['/', '\\']).all(is_safe_segment) {
             continue;
         }
         let is_dir = obj.get("isDir").and_then(Value::as_bool).unwrap_or(false);
