@@ -2,7 +2,7 @@
 //! floating ghost pill under the pointer and, once pulled past the tear threshold, opens that
 //! session in a new standalone window without closing any open tabs, terminals, or files.
 
-use opencode_kernel::Slot;
+use opencode_kernel::{KernelBuilder, OverlayRegistration, Slot};
 use opencode_kit::servers::ServerKey;
 use opencode_ui::palette::{Elevate as _, Pal};
 use rune::{Drag, El, Phase, TextStyle, Tx, col, el, icon, row, spacer, text};
@@ -18,6 +18,17 @@ pub(crate) const SIDEBAR_TEAR_DIST: f32 = 96.0;
 pub(crate) const STRIP_TEAR_DIST: f32 = 64.0;
 
 pub(crate) const OVERLAY_ID: &str = "overlay.row_drag";
+
+/// Registers the row drag's state and its floating preview, and the popped-out file window's state.
+pub(super) fn register(builder: &mut KernelBuilder<App>) {
+    builder.register_slot(&ROW_DRAG);
+    builder.register_overlay(OverlayRegistration::<App>::new(OVERLAY_ID).with_render(
+        crate::overlays::layer::FLOATING_CHROME,
+        |s, cx| layer(s, &crate::palette::pal(s.dark(cx))).into_iter().collect(),
+    ));
+    #[cfg(not(target_arch = "wasm32"))]
+    builder.register_slot(&crate::view::file_window::FILE_WINDOW);
+}
 
 pub(crate) static ROW_DRAG: Slot<RowDrag> = Slot::new();
 

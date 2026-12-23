@@ -23,6 +23,9 @@ use opencode_kit::servers::ServerKey;
 use rune::Tx;
 
 use crate::{RestoreHost, RestoreRoute};
+#[cfg(not(target_arch = "wasm32"))] use opencode_kit::model::preview::decode as decode_preview;
+#[cfg(not(target_arch = "wasm32"))] use crate::preview::{payload_sig, stamp};
+#[cfg(target_arch = "wasm32")] use crate::copies_bridge::{decode_preview, payload_sig, stamp};
 
 /// How many sessions keep a copy (open tabs and the recently shown).
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,8 +52,8 @@ const MAX_DEFERRED_BYTES: usize = 1 << 20;
 const MAX_DEFERRED_BYTES: usize = 512 << 10;
 /// The copies, most recently written first (`[server, session]` pairs).
 const INDEX: (&str, &str) = ("rune.copies", "index");
-/// Replaceable keyed wake for deferred copy cooldowns and preview route settle (`"rst_copy"`).
-const COPIES_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x7273_745f_636f_7079);
+/// Replaceable keyed wake for deferred copy cooldowns and preview route settle (`"rst_cpy0"`).
+pub(crate) const COPIES_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x7273_745f_6370_7930);
 
 type CopyKey = (ServerKey, String);
 type PayloadSig = (usize, u64);
@@ -58,7 +61,7 @@ type PayloadSig = (usize, u64);
 type ArrivedCopy = (ServerKey, String, Vec<Message>, Option<PayloadSig>);
 #[cfg(target_arch = "wasm32")]
 type ArrivedCopy = (ServerKey, String, Option<Vec<u8>>);
-type EncodedCopy = (ServerKey, String, u64, Weak<()>, Vec<u8>);
+type EncodedCopy = (ServerKey, String, u64, Weak<()>, Vec<u8>, PayloadSig);
 
 fn copy_key(host: &dyn RestoreHost, server: &ServerKey, id: &str) -> CopyKey {
     (host.normalize_peer_key(server), id.to_owned())
@@ -124,7 +127,7 @@ impl CopyState {
         self.pending().is_some_and(|p| Arc::ptr_eq(&p.token, token))
     }
     fn rekey(self, canonical: &ServerKey) -> Self {
-        let fix = |mut d: DeferredCopy| { d.sig = crate::preview::payload_sig(canonical.as_str(), &d.bytes); d };
+        let fix = |mut d: DeferredCopy| { d.sig = payload_sig(canonical.as_str(), &d.bytes); d };
         match self {
             Self::Idle | Self::Encoding(_) => self,
             Self::Deferred(d) => Self::Deferred(fix(d)),
@@ -174,7 +177,7 @@ pub struct Copies {
     /// debouncing, drained for copy encoding once the route settles or on urgent close/quit.
     dirty_departed: RefCell<VecDeque<CopyKey>>,
     /// Last cooldown/preview wake timestamp armed via `tx.wake_at_key`.
-    armed_wake: Cell<Option<f64>>,
+    pub(crate) armed_wake: Cell<Option<f64>>,
     /// Reads the storage thread answered: the server, the session, its decoded messages (none
     /// when it had no copy), and the raw v7 payload signature, for the window's next poll.
     arrived: Arc<Mutex<Vec<ArrivedCopy>>>,
@@ -291,10 +294,7 @@ pub fn encode(messages: &[Message]) -> Vec<u8> {
     // to compression (or an empty `v7` marker if still oversized) when a single final message
     // exceeds `BYTES` (existing `CODEC_DEFLATE` rows still decode transparently).
     let slice = &messages[messages.len().saturating_sub(MESSAGES)..];
-    #[cfg(target_arch = "wasm32")]
-    {
-        preview::encode_suffix_raw_within(slice, BYTES).finish_raw_or_compress_within(BYTES)
-    }
+    #[cfg(target_arch = "wasm32")] { crate::copies_bridge::encode_copy_bytes(slice, BYTES) }
     #[cfg(not(target_arch = "wasm32"))]
     {
         preview::encode_suffix_within(slice, BYTES)
@@ -305,8 +305,8 @@ fn decode_copy(server: &ServerKey, bytes: Option<Vec<u8>>) -> (Vec<Message>, Opt
     let Some(b) = bytes else { return (Vec::new(), None) };
     // Only seed `written_sig` for current-version rows so legacy v2..=v6
     // copies upgrade to compressed v7 on their first settled rewrite.
-    let sig = (b.first() == Some(&preview::VERSION)).then(|| crate::preview::payload_sig(server.as_str(), &b));
-    (preview::decode(&b).unwrap_or_default(), sig)
+    let sig = (b.first() == Some(&preview::VERSION)).then(|| payload_sig(server.as_str(), &b));
+    (decode_preview(&b).unwrap_or_default(), sig)
 }
 
 /// The tab of `id` on `server` opens without its transcript in memory: its copy is asked for.
@@ -432,7 +432,7 @@ pub fn poll_copies(host: &mut dyn RestoreHost, tx: &mut Tx) -> bool {
         host.insert_transcript(id.clone(), Transcript::new(id.clone(), messages));
         let stamp = host
             .transcript(&id)
-            .map(|t| crate::preview::stamp(&t.messages, host.transcript_version(&id)))
+            .map(|t| stamp(&t.messages, host.transcript_version(&id)))
             .unwrap_or_default();
         let copies = &mut host.restore_mut().copies;
         if entry.0 == server && let Some(sig) = sig {
@@ -514,9 +514,9 @@ fn consolidate_aliases(host: &mut dyn RestoreHost, only_id: Option<&str>) {
     if dropped { r.preview_poll_stamp.set(None); }
 }
 
-/// Encodes `messages` on a background worker thread and queues the compressed `v7` bytes for
+/// Encodes `messages` and its payload signature on a background worker thread, queuing them for
 /// [`flush_encoded`].
-pub(crate) fn queue_encode(host: &mut dyn RestoreHost, server: ServerKey, id: String, stamp: u64, messages: Vec<Message>) {
+pub(crate) fn queue_encode(host: &mut dyn RestoreHost, server: ServerKey, id: String, stamp: u64, messages: Arc<[Message]>) {
     consolidate_aliases(host, Some(&id));
     let server = host.normalize_peer_key(&server);
     let wake = host.waker();
@@ -530,11 +530,12 @@ pub(crate) fn queue_encode(host: &mut dyn RestoreHost, server: ServerKey, id: St
     host.run_background(Box::new(move || {
         rune::marks::mark("state.copy.encode");
         let bytes = encode(&messages);
+        let sig = payload_sig(server.as_str(), &bytes);
         rune::marks::mark("state.copy.encoded");
         encoded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((server, id, stamp, weak, bytes));
+            .push((server, id, stamp, weak, bytes, sig));
         has_encoded.store(true, Ordering::Release);
         if let Some(w) = wake { w(); }
     }));
@@ -548,12 +549,13 @@ pub(crate) fn flush_encoded(host: &mut dyn RestoreHost, force: bool) {
     let ready = std::mem::take(
         &mut *host.restore().copies.encoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    for (server, id, stamp, weak, bytes) in ready {
+    for (server, id, stamp, weak, bytes, sig) in ready {
         let Some(tok) = weak.upgrade() else { continue };
         consolidate_aliases(host, Some(&id));
         let entry = copy_key(host, &server, &id);
         if host.restore().copies.slots.get(&entry).is_some_and(|st| st.matches_token(&tok)) {
-            store_or_defer(host, &entry.0, &id, stamp, bytes, force);
+            let sig = (entry.0 == server).then_some(sig);
+            store_or_defer_with_sig(host, &entry.0, &id, stamp, bytes, sig, force);
         }
     }
 }
@@ -611,10 +613,14 @@ pub(crate) fn flush_due_deferred(
 /// its [`COPY_COOLDOWN_SECS`] cooldown has elapsed. Otherwise buffers the compressed bytes in
 /// `slots`, preserving the existing cooldown deadline and enforcing memory caps.
 pub(crate) fn store_or_defer(host: &mut dyn RestoreHost, server: &ServerKey, id: &str, stamp: u64, bytes: Vec<u8>, force: bool) {
+    store_or_defer_with_sig(host, server, id, stamp, bytes, None, force);
+}
+
+fn store_or_defer_with_sig(host: &mut dyn RestoreHost, server: &ServerKey, id: &str, stamp: u64, bytes: Vec<u8>, sig: Option<PayloadSig>, force: bool) {
     consolidate_aliases(host, Some(id));
     let entry = copy_key(host, server, id);
     let norm = entry.0.clone();
-    let sig = crate::preview::payload_sig(norm.as_str(), &bytes);
+    let sig = sig.filter(|_| *server == norm).unwrap_or_else(|| payload_sig(norm.as_str(), &bytes));
     let clock = host.clock();
     let is_shown = host
         .restore()
@@ -740,7 +746,7 @@ fn write_to_storage(
     clock: f64,
 ) {
     let entry = copy_key(host, server, id);
-    let sig = if *server == entry.0 { sig } else { crate::preview::payload_sig(entry.0.as_str(), &bytes) };
+    let sig = if *server == entry.0 { sig } else { payload_sig(entry.0.as_str(), &bytes) };
     let server = entry.0.clone();
     let unchanged = {
         let copies = &mut host.restore_mut().copies;

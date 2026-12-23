@@ -102,30 +102,20 @@ pub fn pop_out_file_tab(s: &App, server: ServerKey, session_id: &str, key: &str)
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dock_file_back(s: &App, rel_path: &str, screen_point: Option<(i32, i32)>, tx: &mut rune::Tx) {
     let tab_key = crate::files::data::file_tab_key(rel_path);
-    let target = super::OPEN.with(|o| {
-        let mut candidates: Vec<_> = o
-            .borrow()
-            .iter()
-            .filter(|w| w.life.saved() && w.id != s.window.id)
-            .map(|w| (w.handle.clone(), w.app.clone(), w.focused))
-            .collect();
-        candidates.sort_by_key(|w| std::cmp::Reverse(w.2));
-        if let Some(pt) = screen_point {
-            if let Some((handle, app, _)) = candidates.iter().find(|(handle, _, _)| {
-                let Some(p) = handle.placement().filter(|p| !p.minimized) else {
-                    return false;
-                };
+    let mut candidates = super::saved_window_targets(&[&s.window.id]);
+    candidates.sort_by_key(|w| std::cmp::Reverse(w.4));
+    let under_pointer = screen_point.and_then(|pt| {
+        candidates.iter().position(|(_, handle, ..)| {
+            handle.placement().filter(|p| !p.minimized).is_some_and(|p| {
                 pt.0 >= p.content_position.0
                     && pt.1 >= p.content_position.1
                     && pt.0 <= p.content_position.0 + p.content_size.0 as i32
                     && pt.1 <= p.content_position.1 + p.content_size.1 as i32
-            }) {
-                return Some((handle.clone(), app.clone()));
-            }
-        }
-        candidates.into_iter().next().map(|(h, a, _)| (h, a))
+            })
+        })
     });
-    if let Some((handle, app)) = target {
+    let target = candidates.into_iter().nth(under_pointer.unwrap_or(0));
+    if let Some((_, handle, app, ..)) = target {
         app.update(move |a, tx| {
             a.open_side_tab(&tab_key, None, false, true, tx);
         });

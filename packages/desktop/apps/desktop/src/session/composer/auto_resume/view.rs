@@ -42,9 +42,17 @@ fn status_dot(color: Color) -> El {
     el().size(7.0, 7.0).radius(999.0).fill(color)
 }
 
+/// The routed session's bar, when [`super::dock_stamp`] says it shows.
+pub(crate) fn dock_bar(s: &App, p: &Pal) -> Option<El> {
+    match rune::Tracked::untracked(&s.route) {
+        Route::Session { id, .. } if super::dock_stamp(s).is_some() => bar(s, p, id),
+        _ => None,
+    }
+}
+
 /// Renders the rounded auto-resume bar above the prompt textarea when the active session's model
 /// has a limit/reset window from the usage meter or auto-resume is currently armed.
-pub(crate) fn bar(s: &App, p: &Pal, session_id: &str) -> Option<El> {
+fn bar(s: &App, p: &Pal, session_id: &str) -> Option<El> {
     let server = match &*s.route {
         Route::Session { server, id } if id == session_id => server,
         _ => crate::servers::runtime::active(s),

@@ -33,7 +33,7 @@ pub(in crate::plugin_host) fn eval_composer_pill_impl(
                 let dir = ctx.new_str(directory);
                 ctx.obj_set_str(obj, "sessionId", sid);
                 ctx.obj_set_str(obj, "directory", dir);
-                vec![obj]
+                [obj]
             },
             |ctx, val| {
                 if val.is_nullish() {
@@ -144,15 +144,8 @@ pub(in crate::plugin_host) fn popover_view_impl(app: &App, p: &Pal) -> Vec<El> {
         .press_focuses_below()
         .on_secondary_press(|s: &mut App, _: rune::PointerPress, tx: &mut Tx| requests::close_popover(s, tx));
     let scrim = if crate::popup::PRESS_ON_DOWN { scrim.press_on_down() } else { scrim };
-    if let Overlay::PillMenu { anchor, .. } = &app.plugins.overlay {
-        let menu_sid = match data {
-            Data::Map(m) => match m.get("sessionId") {
-                Some(Data::String(s)) => Some(s.as_str()),
-                _ => None,
-            },
-            _ => None,
-        };
-        if menu_sid.is_some() && menu_sid != app.active_session_id() {
+    if let Overlay::PillMenu { anchor, scope, .. } = &app.plugins.overlay {
+        if !super::slots::pills::composer_scope_matches(app, scope) {
             return Vec::new();
         }
         let pill = half.contribs.borrow().composer_pills.iter().find(|c| c.spec.id == *id).map(|c| (c.key, c.f("renderMenu").cloned(), c.f("show").cloned()));
@@ -161,7 +154,7 @@ pub(in crate::plugin_host) fn popover_view_impl(app: &App, p: &Pal) -> Vec<El> {
             return Vec::new();
         };
         let pl = &app.plugins.list[i];
-        let sid = menu_sid.unwrap_or("");
+        let sid = scope.as_str();
         let dir = app.composer_pill_directory(sid);
         let cached = pl.adopted_script().and_then(|s| super::slots::cached_composer_pill(app, pl, s, key, sid, dir, menu.is_none(), || show)).map(|(_, v)| v);
         let Some(cached) = cached else {
@@ -188,10 +181,14 @@ pub(in crate::plugin_host) fn popover_view_impl(app: &App, p: &Pal) -> Vec<El> {
         };
         // For `renderMenu`, the host keeps only the frame; for `rows`, it renders a standard
         // popover menu. In both cases the view's title (else its label) names it (`plugin-pills.tsx`).
-        let card = col()
+        let mut card = col()
             .key(if sid.is_empty() { ["plugin-pill-popover-", key].concat() } else { ["plugin-pill-popover-", sid, "-", key].concat() })
             .role(role)
             .label(name)
+            .focusable(true)
+            .tab_index(-1)
+            .no_focus_ring()
+            .focus_return(anchor.clone())
             .w(320.0)
             // `w-80 p-1` inside a 0.5 transparent border (`[data-composer-pill-panel]`).
             .padding(4.5)
@@ -200,9 +197,13 @@ pub(in crate::plugin_host) fn popover_view_impl(app: &App, p: &Pal) -> Vec<El> {
             .elevate(p.floating)
             .on_press(|_: &mut App| {})
             .child(content);
+        // Scoped to the bundled `goal` pill so third-party `renderMenu` popovers stay unaffected without expanding the plugin spec.
+        if role == "dialog" && key == "goal.goal" {
+            card = card.described_by("pill-summary");
+        }
         return wrap_popover_modal(app, vec![scrim, crate::popover::place(&app.diag.knobs, card, anchor, rune::Side::Top, rune::Align::Start, 8.0)]);
     }
-    let Overlay::Popover { anchor, side, align, gap, flyout, .. } = &app.plugins.overlay else { return Vec::new() };
+    let Overlay::Popover { anchor, point, offset, side, align, gap, flyout, .. } = &app.plugins.overlay else { return Vec::new() };
     let found = half.contribs.borrow().popovers.iter().find(|c| c.spec.id == *id).map(|c| (c.key, c.f("render").cloned()));
     let Some((key, Some(f))) = found else { return Vec::new() };
     // Match the wide header (`shell/view/header/plugins/context.rs`): only mark usage unmeasured
@@ -221,11 +222,26 @@ pub(in crate::plugin_host) fn popover_view_impl(app: &App, p: &Pal) -> Vec<El> {
         data.clone()
     };
     let content = render(app, p, i, &["popover:", id.as_str()].concat(), &f, map([("data", data)]));
-    let mut content = col().key(["plugin-popover-", key].concat()).on_press(|_: &mut App| {}).child(content);
+    let mut content = col().key(["plugin-popover-", key].concat()).on_background_press(|_: &mut App| {}).child(content);
     if key == "browser.site" {
         content = content.motion(rune::Spring::NONE).instant_changes();
     }
-    let mut out = vec![scrim, crate::popover::place(&app.diag.knobs, content, anchor, *side, *align, *gap)];
+    let (dx, dy) = match side {
+        rune::Side::Top | rune::Side::Bottom => (*offset, 0.0),
+        rune::Side::Left | rune::Side::Right => (0.0, *offset),
+    };
+    let placed = if let Some([x, y]) = point {
+        content
+            .transition(crate::popover::motion::transition(&app.diag.knobs, *side, *align))
+            .anchored_rect_fit([x + dx, y + dy, 0.0, 0.0], *side, *align, *gap)
+            .anchored_round()
+    } else if *offset != 0.0 {
+        let shifted = col().ml(dx).mt(dy).child(content);
+        crate::popover::place(&app.diag.knobs, col().key(["plugin-popover-wrap-", key].concat()).child(shifted), anchor, *side, *align, *gap)
+    } else {
+        crate::popover::place(&app.diag.knobs, content, anchor, *side, *align, *gap)
+    };
+    let mut out = vec![scrim, placed];
     out.extend(flyout_view(app, p, i, flyout));
     wrap_popover_modal(app, out)
 }
@@ -271,12 +287,12 @@ fn flyout_view(app: &App, p: &Pal, i: usize, flyout: &Flyout) -> Option<El> {
             requests::step_flyout(s, None, FlyoutEvent::Settled, tx);
         })
         .child(content);
-    Some(col().key(["plugin-flyout-", key].concat()).anchored(list.row.clone(), list.side, rune::Align::Start, 6.0).on_press(|_: &mut App| {}).child(body))
+    Some(col().key(["plugin-flyout-", key].concat()).anchored(list.row.clone(), list.side, rune::Align::Start, 6.0).on_background_press(|_: &mut App| {}).child(body))
 }
 
 /// The open plugin dialog's card sized for `win`, without its modal scrim or focus trap (for
 /// standalone story stages as well as [`dialog_view`]).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 pub fn dialog_card(app: &App, p: &Pal, win: [f32; 2]) -> Option<(&'static str, El)> {
     dialog_card_at(app, p, win).map(|(key, card, _)| (key, card))
 }

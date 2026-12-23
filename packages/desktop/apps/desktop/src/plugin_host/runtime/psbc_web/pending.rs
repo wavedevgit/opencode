@@ -3,7 +3,7 @@
 //! and bounded server-event buffering while a plugin stays in `Life::Loading`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use opencode_kit::client_mcp::{McpCall, McpResult};
@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::App;
-use crate::plugin_host::commands::Cmd;
+use crate::plugin_host::commands::{Cmd, SlashRun};
 use crate::plugin_host::{Life, Tier};
 use crate::servers::runtime::same_peer_key;
 
@@ -56,9 +56,11 @@ pub(super) enum PendingAction {
     Command {
         id: String,
         input: Option<String>,
+        restore_input: Option<String>,
         slash_raw: Option<String>,
         session_scoped: bool,
         origin: OriginContext,
+        on_ran: Option<Box<dyn FnOnce(&mut App) + 'static>>,
     },
     MenuItem {
         key: String,
@@ -91,7 +93,7 @@ pub(super) struct LoadingCommand {
 
 struct PluginQueue {
     generation: u64,
-    actions: VecDeque<PendingAction>,
+    actions: Vec<PendingAction>,
     /// Recorded command entries kept visible while this plugin is `Life::Loading` so repeated
     /// slash commands (e.g. a second `/btw`) route into the queue instead of falling through to
     /// ordinary prompt submission.
@@ -102,18 +104,29 @@ type BufferedEvent = (String, String, Arc<Value>);
 
 struct LoadingSub {
     prefixes: Vec<String>,
-    events: VecDeque<BufferedEvent>,
+    events: Vec<BufferedEvent>,
 }
 
+fn lookup_index<V>(entries: &[(String, V)], id: &str) -> Result<usize, usize> {
+    entries.binary_search_by(|(k, _)| k.as_str().cmp(id))
+}
+fn upsert_entry<V>(entries: &mut Vec<(String, V)>, id: &str, value: V) -> Option<V> {
+    match lookup_index(entries, id) {
+        Ok(i) => Some(std::mem::replace(&mut entries[i].1, value)),
+        Err(i) => { entries.insert(i, (id.to_owned(), value)); None }
+    }
+}
+fn remove_entry<V>(entries: &mut Vec<(String, V)>, id: &str) -> Option<V> { lookup_index(entries, id).ok().map(|i| entries.remove(i).1) }
+
 /// Per-window coordinator for `Life::Loading` plugins' queued wake actions and buffered server
-/// events.
+/// events. Both tables stay sorted by plugin ID to preserve deterministic lookup/iteration order.
 #[derive(Default)]
 pub(crate) struct PendingQueues {
-    queues: BTreeMap<String, PluginQueue>,
+    queues: Vec<(String, PluginQueue)>,
     next_gen: u64,
     /// Stored behind `RefCell` so `listens_loading` and `buffer_loading_event` work via `&App`
     /// without marking `Tracked<PluginHost>` dirty on unrelated events.
-    loading_events: RefCell<BTreeMap<String, LoadingSub>>,
+    loading_events: RefCell<Vec<(String, LoadingSub)>>,
 }
 
 impl PendingQueues {
@@ -122,52 +135,39 @@ impl PendingQueues {
         id: &str,
         prefixes: Vec<String>,
         commands: Vec<LoadingCommand>,
-    ) -> (u64, VecDeque<PendingAction>) {
+    ) -> (u64, Vec<PendingAction>) {
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let generation = self.next_gen;
-        let abandoned = self.queues.remove(id).map_or_else(VecDeque::new, |q| q.actions);
-        self.queues.insert(
-            id.to_owned(),
-            PluginQueue { generation, actions: VecDeque::new(), commands },
-        );
+        let next = PluginQueue { generation, actions: Vec::new(), commands };
+        let abandoned = upsert_entry(&mut self.queues, id, next).map_or_else(Vec::new, |q| q.actions);
         let mut subs = self.loading_events.borrow_mut();
-        if let Some(old) = subs.remove(id) {
-            drop_buffered_events(old.events);
-        }
-        if !prefixes.is_empty() {
-            subs.insert(id.to_owned(), LoadingSub { prefixes, events: VecDeque::new() });
-        }
+        let old = if prefixes.is_empty() { remove_entry(&mut *subs, id) } else {
+            upsert_entry(&mut *subs, id, LoadingSub { prefixes, events: Vec::new() })
+        };
+        if let Some(old) = old { drop_buffered_events(old.events); }
         (generation, abandoned)
     }
 
-    pub(super) fn generation_of(&self, id: &str) -> Option<u64> {
-        self.queues.get(id).map(|q| q.generation)
-    }
+    pub(super) fn generation_of(&self, id: &str) -> Option<u64> { lookup_index(&self.queues, id).ok().map(|i| self.queues[i].1.generation) }
+    pub(super) fn matches_generation(&self, id: &str, generation: u64) -> bool { self.generation_of(id) == Some(generation) }
 
-    pub(super) fn matches_generation(&self, id: &str, generation: u64) -> bool {
-        self.queues.get(id).is_some_and(|q| q.generation == generation)
-    }
-
-    pub(super) fn take_actions_if_gen(&mut self, id: &str, generation: u64) -> VecDeque<PendingAction> {
-        if !self.matches_generation(id, generation) {
-            return VecDeque::new();
+    pub(super) fn take_actions_if_gen(&mut self, id: &str, generation: u64) -> Vec<PendingAction> {
+        match lookup_index(&self.queues, id) {
+            Ok(i) if self.queues[i].1.generation == generation => self.queues.remove(i).1.actions,
+            _ => Vec::new(),
         }
-        self.queues.remove(id).map_or_else(VecDeque::new, |q| q.actions)
     }
 
     fn push(&mut self, id: &str, action: PendingAction) -> Result<Option<PendingAction>, PendingAction> {
-        let Some(queue) = self.queues.get_mut(id) else {
-            return Err(action);
-        };
-        let evicted = (queue.actions.len() >= MAX_PENDING_PER_PLUGIN)
-            .then(|| queue.actions.pop_front())
-            .flatten();
-        queue.actions.push_back(action);
+        let Ok(i) = lookup_index(&self.queues, id) else { return Err(action) };
+        let actions = &mut self.queues[i].1.actions;
+        let evicted = (actions.len() >= MAX_PENDING_PER_PLUGIN).then(|| actions.remove(0));
+        actions.push(action);
         Ok(evicted)
     }
 }
 
-fn drop_buffered_events(events: VecDeque<BufferedEvent>) {
+fn drop_buffered_events(events: Vec<BufferedEvent>) {
     for (_, _, data) in events {
         crate::plugin_host::drop_arc_value_off_ui(data);
     }
@@ -198,7 +198,7 @@ fn enqueue_for_loading(app: &mut App, plugin: &str, action: PendingAction) -> Op
     }
 }
 
-pub(super) fn cancel_actions(app: &mut App, actions: VecDeque<PendingAction>, reason: &str) {
+pub(super) fn cancel_actions(app: &mut App, actions: Vec<PendingAction>, reason: &str) {
     for action in actions {
         cancel_single_action(app, action, reason);
     }
@@ -222,52 +222,38 @@ fn cancel_single_action(app: &mut App, action: PendingAction, reason: &str) {
 /// slash-command text.
 pub(crate) fn cancel_loading(app: &mut App, plugin: &str, reason: &str) {
     app.plugins.sleep_after_record.remove(plugin);
-    let actions = app.plugins.pending_wakes.queues.remove(plugin).map(|q| q.actions);
-    let loading = app.plugins.pending_wakes.loading_events.borrow_mut().remove(plugin);
-    if let Some(sub) = loading {
-        drop_buffered_events(sub.events);
-    }
-    if let Some(caught) = app.plugins.dormant.catch_up.remove(plugin) {
-        for (_, _, data) in caught {
-            crate::plugin_host::drop_arc_value_off_ui(data);
-        }
-    }
-    if let Some(actions) = actions {
-        for action in actions {
-            cancel_single_action(app, action, reason);
-        }
-    }
+    let actions = remove_entry(&mut app.plugins.pending_wakes.queues, plugin).map(|q| q.actions);
+    let loading = remove_entry(&mut *app.plugins.pending_wakes.loading_events.borrow_mut(), plugin);
+    if let Some(sub) = loading { drop_buffered_events(sub.events); }
+    if let Some(caught) = app.plugins.dormant.catch_up.remove(plugin) { drop_buffered_events(caught); }
+    if let Some(actions) = actions { cancel_actions(app, actions, reason); }
 }
 
 /// Whether any `Life::Loading` plugin has a recorded server-event subscription matching `ty`.
 pub(crate) fn listens_loading(app: &App, ty: &str) -> bool {
     let subs = rune::Tracked::untracked(&app.plugins).pending_wakes.loading_events.borrow();
-    subs.values().any(|sub| sub.prefixes.iter().any(|p| ty.starts_with(p.as_str())))
+    subs.iter().any(|(_, sub)| sub.prefixes.iter().any(|p| ty.starts_with(p.as_str())))
 }
 
 /// Buffers server event `(server_id, ty, data)` for every `Life::Loading` plugin subscribed to
 /// `ty`, bounded to [`MAX_LOADING_EVENTS`] per plugin.
 pub(crate) fn buffer_loading_event(app: &App, server_id: &str, ty: &str, data: &Arc<Value>) {
     let mut subs = rune::Tracked::untracked(&app.plugins).pending_wakes.loading_events.borrow_mut();
-    for sub in subs.values_mut() {
+    for (_, sub) in subs.iter_mut() {
         if !sub.prefixes.iter().any(|p| ty.starts_with(p.as_str())) {
             continue;
         }
-        if sub.events.len() >= MAX_LOADING_EVENTS
-            && let Some((_, _, old)) = sub.events.pop_front()
-        {
-            crate::plugin_host::drop_arc_value_off_ui(old);
+        if sub.events.len() >= MAX_LOADING_EVENTS {
+            crate::plugin_host::drop_arc_value_off_ui(sub.events.remove(0).2);
         }
-        sub.events.push_back((server_id.to_owned(), ty.to_owned(), Arc::clone(data)));
+        sub.events.push((server_id.to_owned(), ty.to_owned(), Arc::clone(data)));
     }
 }
 
 /// Moves any server events buffered while `id` was `Life::Loading` into `dormant.catch_up[id]`
 /// (deduplicating against `app.plugins.events`) so the next poll delivers them in order.
 pub(super) fn drain_loading_events_to_catch_up(app: &mut App, id: &str) {
-    let Some(sub) = app.plugins.pending_wakes.loading_events.borrow_mut().remove(id) else {
-        return;
-    };
+    let Some(sub) = remove_entry(&mut *app.plugins.pending_wakes.loading_events.borrow_mut(), id) else { return };
     if sub.events.is_empty() {
         return;
     }
@@ -311,12 +297,41 @@ pub(super) fn loading_commands_from_record(entries: &[Entry]) -> Vec<LoadingComm
         .collect()
 }
 
+/// Returns `(order, default_first_chord)` for the first recorded command matching `id` across
+/// currently `Life::Loading` plugins, matching [`extend_loading_commands`] without building `Cmd`
+/// entries or interning strings; parsing the single matched keybind string still allocates a short
+/// chord `Vec` inside Rune.
+pub(crate) fn loading_command_chord(app: &App, id: &str) -> Option<(i64, Option<rune::Chord>)> {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    for (plugin_id, queue) in &plugins.pending_wakes.queues {
+        if queue.commands.is_empty() {
+            continue;
+        }
+        let Some(p) = plugins.find(plugin_id).map(|i| &plugins.list[i]) else { continue };
+        if !matches!(p.life, Life::Loading) {
+            continue;
+        }
+        if let Some(cmd) = queue.commands.iter().find(|cmd| cmd.key == id) {
+            let order = cmd.spec.order.unwrap_or(i64::MAX);
+            let chord = cmd
+                .spec
+                .bind
+                .as_deref()
+                .and_then(|b| b.parse::<Keybind>().ok())
+                .and_then(|k| k.chords().first().copied());
+            return Some((order, chord));
+        }
+    }
+    None
+}
+
 /// Appends recorded commands belonging to currently `Life::Loading` plugins to `out`, using the
 /// same native bundled flag predicates as `bridge::commands::flag`.
 pub(crate) fn extend_loading_commands(app: &App, out: &mut Vec<Cmd>) {
     use crate::plugin_host::bridge::command_flags;
     use crate::plugin_host::icons::intern;
     let plugins = rune::Tracked::untracked(&app.plugins);
+    let mut seen_ids: Option<HashSet<&'static str>> = None;
     for (plugin_id, queue) in &plugins.pending_wakes.queues {
         if queue.commands.is_empty() {
             continue;
@@ -327,7 +342,17 @@ pub(crate) fn extend_loading_commands(app: &App, out: &mut Vec<Cmd>) {
         }
         let bundled = p.tier == Tier::Bundled;
         for cmd in &queue.commands {
-            if out.iter().any(|existing| existing.id == cmd.key) {
+            let duplicate = match &mut seen_ids {
+                Some(set) => !set.insert(cmd.key),
+                None if out.len() > 8 => {
+                    let mut set: HashSet<&'static str> = out.iter().map(|existing| existing.id).collect();
+                    let inserted = set.insert(cmd.key);
+                    seen_ids = Some(set);
+                    !inserted
+                }
+                None => out.iter().any(|existing| existing.id == cmd.key),
+            };
+            if duplicate {
                 continue;
             }
             let s = &cmd.spec;
@@ -353,6 +378,7 @@ pub(crate) fn extend_loading_commands(app: &App, out: &mut Vec<Cmd>) {
                 order: s.order,
                 section: s.section.map(command_flags::section),
                 hidden: eval_flag("hidden", cmd.has_hidden_fn, s.hidden, false),
+                slash_only: crate::plugin_host::commands::is_slash_only_spec(s, cmd.has_hidden_fn),
                 follows: s.follows.as_deref().map(intern),
                 featured: s.featured == Some(true),
                 editable: s.editable == Some(true),
@@ -411,6 +437,8 @@ pub(crate) fn queue_command_if_loading(
     known: Option<CommandWakeMeta>,
     id: &str,
     input: Option<&str>,
+    restore_input: Option<&str>,
+    on_ran: &mut Option<Box<dyn FnOnce(&mut App) + 'static>>,
 ) -> bool {
     let (plugin, mut session_scoped, slash_name) = match known {
         Some(m) => (m.owner, m.session_scoped, m.slash_name),
@@ -429,18 +457,27 @@ pub(crate) fn queue_command_if_loading(
     if input.is_some() {
         session_scoped = true;
     }
-    let slash_raw = input.map(|text| {
+    let slash_raw = restore_input.or(input).map(|text| {
         let name = slash_name.as_deref().unwrap_or(&plugin);
         if text.trim().is_empty() { format!("/{name}") } else { format!("/{name} {text}") }
     });
     let action = PendingAction::Command {
         id: id.to_owned(),
         input: input.map(str::to_owned),
+        restore_input: restore_input.map(str::to_owned),
         slash_raw,
         session_scoped,
         origin: OriginContext::capture(app),
+        on_ran: on_ran.take(),
     };
-    enqueue_for_loading(app, &plugin, action).is_none()
+    match enqueue_for_loading(app, &plugin, action) {
+        None => true,
+        Some(PendingAction::Command { on_ran: returned, .. }) => {
+            *on_ran = returned;
+            false
+        }
+        Some(_) => false,
+    }
 }
 
 /// Resolves the dormant owner of menu item `key` before `wake_owners` clears its recorded contribs.
@@ -590,7 +627,7 @@ pub(crate) fn queue_callback_if_loading(
 pub(super) fn replay_actions(
     app: &mut App,
     plugin: &str,
-    actions: VecDeque<PendingAction>,
+    actions: Vec<PendingAction>,
     tx: &mut Tx,
 ) {
     let mut iter = actions.into_iter();
@@ -605,7 +642,15 @@ pub(super) fn replay_actions(
             return;
         }
         match action {
-            PendingAction::Command { id, input, slash_raw, session_scoped, origin } => {
+            PendingAction::Command {
+                id,
+                input,
+                restore_input,
+                slash_raw,
+                session_scoped,
+                origin,
+                on_ran,
+            } => {
                 if session_scoped && !origin.matches(app) {
                     if let Some(raw) = slash_raw {
                         restore_or_notify_slash(
@@ -618,8 +663,17 @@ pub(super) fn replay_actions(
                     }
                     continue;
                 }
-                let ran = crate::plugin_host::bridge::commands::run(app, &id, input.as_deref(), tx);
-                if !ran && let Some(raw) = slash_raw {
+                let outcome = crate::plugin_host::bridge::commands::run_with_on_ran(
+                    app,
+                    &id,
+                    input.as_deref(),
+                    restore_input.as_deref(),
+                    tx,
+                    on_ran,
+                );
+                if matches!(outcome, SlashRun::Failed | SlashRun::NotHandled)
+                    && let Some(raw) = slash_raw
+                {
                     restore_or_notify_slash(
                         app,
                         &id,

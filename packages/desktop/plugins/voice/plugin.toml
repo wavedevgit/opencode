@@ -2,7 +2,7 @@
 id = "voice"
 name = "Voice"
 version = "0.3.0"
-contract = "1.23"
+contract = "1.24"
 description = "Read messages aloud with Kokoro and talk in a separate temporary voice session"
 capabilities = ["network", "microphone", "server-write"]
 

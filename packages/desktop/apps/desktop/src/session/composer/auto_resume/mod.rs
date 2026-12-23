@@ -21,7 +21,7 @@ use crate::servers::runtime::same_peer_key;
 use crate::{App, Route};
 
 use sync::sync_status;
-pub(crate) use view::bar;
+pub(crate) use view::dock_bar;
 
 const RPC_ID: &str = "auto-resume";
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
