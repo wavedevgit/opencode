@@ -2,6 +2,7 @@
 //! with the existing usage meter (`crate::dialogs::usage`) so a session can be armed to
 //! automatically resume once its model limit window resets — even after the desktop app closes.
 
+mod sync;
 mod view;
 
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use crate::pickers::PickerHost as _;
 use crate::servers::runtime::same_peer_key;
 use crate::{App, Route};
 
+use sync::sync_status;
 pub(crate) use view::bar;
 
 const RPC_ID: &str = "auto-resume";
@@ -84,7 +86,10 @@ pub enum SessionState {
 
 enum Event {
     SyncStarted { server: ServerKey },
-    SyncFinished { server: ServerKey, armed: Option<(i64, Option<String>)> },
+    /// `known` is the schedule on show when the request left.
+    SyncFinished { server: ServerKey, armed: Option<(i64, Option<String>)>, known: Option<i64> },
+    /// The server could not say, so what is on show stays.
+    SyncFailed,
     ArmStarted { server: ServerKey, reset_at_ms: i64 },
     ArmSucceeded { server: ServerKey, reset_at_ms: i64, provider: Option<String> },
     CancelStarted { server: ServerKey, reset_at_ms: i64 },
@@ -101,7 +106,12 @@ fn step(state: &mut SessionState, event: Event) {
                 *state = SessionState::Syncing { server };
             }
         }
-        Event::SyncFinished { server, armed } => match armed {
+        Event::SyncFailed => {
+            if matches!(state, SessionState::Syncing { .. }) {
+                *state = SessionState::Idle;
+            }
+        }
+        Event::SyncFinished { server, armed, known } => match armed {
             Some((reset_at_ms, provider)) => {
                 *state = SessionState::Armed {
                     server,
@@ -110,11 +120,12 @@ fn step(state: &mut SessionState, event: Event) {
                     resynced_past_reset: false,
                 };
             }
-            None => {
-                if !matches!(state, SessionState::Arming { .. } | SessionState::Cancelling { .. }) {
-                    *state = SessionState::Idle;
-                }
-            }
+            // A schedule made after the request left is newer than its answer.
+            None => match state {
+                SessionState::Arming { .. } | SessionState::Cancelling { .. } => {}
+                SessionState::Armed { reset_at_ms, .. } if known != Some(*reset_at_ms) => {}
+                _ => *state = SessionState::Idle,
+            },
         },
         Event::ArmStarted { server, reset_at_ms } => {
             *state = SessionState::Arming { server, reset_at_ms };
@@ -492,35 +503,6 @@ fn ensure_global_plugin_installed() -> Result<std::path::PathBuf, String> {
     let dest = plugins_dir.join("opencode-auto-resume.ts");
     opencode_kit::plugin_install::write(&dest, EMBEDDED_PLUGIN_SOURCE)?;
     Ok(dest)
-}
-
-fn sync_status(s: &mut App, server: ServerKey, session_id: String) {
-    if !s.live() {
-        return;
-    }
-    let dir = session_directory(s, &session_id);
-    s.kernel.slots.get_mut(&AUTO_RESUME).apply(&session_id, Event::SyncStarted { server: server.clone() });
-    let sid = session_id.clone();
-    let srv_key = server.clone();
-    s.job_async(move |srv| async move {
-        let body = json!({ "input": { "sessionID": sid } });
-        let res = srv
-            .plugin_request("POST", &rpc_path("status"), Some(body), dir.as_deref(), &[], Some(RPC_TIMEOUT))
-            .await;
-        let armed = match res {
-            Ok((status, json_body, _)) if (200..300).contains(&status) => {
-                parse_status_output(json_body.as_ref())
-            }
-            _ => None,
-        };
-        Box::new(move |s: &mut App, tx: &mut Tx| {
-            s.kernel
-                .slots
-                .get_mut(&AUTO_RESUME)
-                .apply(&session_id, Event::SyncFinished { server: srv_key, armed });
-            tx.instant();
-        }) as Apply
-    });
 }
 
 pub(super) fn arm(

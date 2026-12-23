@@ -13,6 +13,7 @@ type Schedule = {
   model: string | null
   prompt: string
   armedAt: number
+  failures?: number
 }
 type Prompt = {
   sessionID: string
@@ -33,6 +34,9 @@ const DEFAULT_BUFFER_MS = 4_000
 const MAX_BUFFER_MS = 60_000
 const MAX_TIMEOUT_MS = 60_000
 const POLL_INTERVAL_MS = 15_000
+const RETRY_DELAY_MS = 30_000
+const MAX_FAILURES = 5
+const STALE_CLAIM_MS = 60_000
 const ANY_OBJECT_SCHEMA = { type: "object", additionalProperties: true } as const
 
 export function defaultStatePath() {
@@ -98,6 +102,25 @@ function normalizeDirectory(dir: unknown) {
   return trimmed ? path.resolve(trimmed) : undefined
 }
 
+/**
+ * Takes the right to fire a schedule. Every loaded project watches every schedule, and a second OpenCode server may
+ * share the file, so whoever creates the claim fires and the rest find the schedule gone.
+ */
+function claim(statePath: string, sessionID: string) {
+  const file = `${statePath}.${encodeURIComponent(sessionID)}.claim`
+  try {
+    if (Date.now() - fs.statSync(file).mtimeMs > STALE_CLAIM_MS) fs.rmSync(file, { force: true })
+  } catch {
+    // No earlier claim.
+  }
+  try {
+    fs.closeSync(fs.openSync(file, "wx"))
+  } catch {
+    return undefined
+  }
+  return () => fs.rmSync(file, { force: true })
+}
+
 export function createAutoResumeController(options: ControllerOptions) {
   const statePath = options.statePath ?? defaultStatePath()
   const locationDirectory = normalizeDirectory(options.locationDirectory)
@@ -110,13 +133,6 @@ export function createAutoResumeController(options: ControllerOptions) {
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let disposed = false
 
-  function ownsSchedule(schedule: Schedule | undefined) {
-    if (!schedule) return false
-    const targetDir = normalizeDirectory(schedule.directory)
-    if (!targetDir || !locationDirectory) return true
-    return targetDir === locationDirectory
-  }
-
   function clearSessionTimer(sessionID: string) {
     const handle = timers.get(sessionID)
     if (handle !== undefined) {
@@ -127,14 +143,14 @@ export function createAutoResumeController(options: ControllerOptions) {
 
   function updatePollTimer() {
     if (disposed) return
-    const hasOwned = timers.size > 0
-    if (hasOwned && pollTimer === null) {
+    const pending = timers.size > 0
+    if (pending && pollTimer === null) {
       pollTimer = setInterval(() => {
         if (disposed) return
         syncFromDisk()
       }, POLL_INTERVAL_MS)
       if (typeof pollTimer.unref === "function") pollTimer.unref()
-    } else if (!hasOwned && pollTimer !== null) {
+    } else if (!pending && pollTimer !== null) {
       clearInterval(pollTimer)
       pollTimer = null
     }
@@ -144,16 +160,17 @@ export function createAutoResumeController(options: ControllerOptions) {
     if (disposed || firing.has(sessionID)) return
     clearSessionTimer(sessionID)
 
-    const schedules = readStateFile(statePath)
-    const schedule = schedules[sessionID]
-    if (!schedule || !ownsSchedule(schedule)) {
+    const release = claim(statePath, sessionID)
+    if (!release) {
       updatePollTimer()
       return
     }
-
-    const fireAt = schedule.resetAt + schedule.bufferMs
-    if (now() < fireAt) {
-      scheduleTimer(schedule)
+    const schedules = readStateFile(statePath)
+    const schedule = schedules[sessionID]
+    if (!schedule || now() < schedule.fireAt) {
+      release()
+      if (schedule) scheduleTimer(schedule)
+      updatePollTimer()
       return
     }
 
@@ -164,6 +181,7 @@ export function createAutoResumeController(options: ControllerOptions) {
     } catch (err) {
       logError("failed to persist state before firing", err)
     }
+    release()
     updatePollTimer()
 
     try {
@@ -178,15 +196,27 @@ export function createAutoResumeController(options: ControllerOptions) {
       })
     } catch (err) {
       logError(`failed to auto-resume session ${sessionID}`, err)
+      retry(schedule)
     } finally {
       firing.delete(sessionID)
     }
   }
 
+  /** Puts a schedule whose prompt failed back, unless the chat was scheduled again meanwhile. */
+  function retry(schedule: Schedule) {
+    const failures = (schedule.failures ?? 0) + 1
+    const schedules = readStateFile(statePath)
+    if (failures > MAX_FAILURES || Object.hasOwn(schedules, schedule.sessionID)) return
+    const next = { ...schedule, failures, fireAt: now() + RETRY_DELAY_MS }
+    schedules[schedule.sessionID] = next
+    writeStateFile(statePath, schedules)
+    scheduleTimer(next)
+  }
+
   function scheduleTimer(schedule: Schedule) {
-    if (disposed || !ownsSchedule(schedule)) return
+    if (disposed) return
     clearSessionTimer(schedule.sessionID)
-    const fireAt = schedule.resetAt + schedule.bufferMs
+    const fireAt = schedule.fireAt
     const remaining = Math.max(0, fireAt - now())
     const delay = Math.min(remaining, MAX_TIMEOUT_MS)
     const handle = setTimeout(() => {
@@ -213,9 +243,7 @@ export function createAutoResumeController(options: ControllerOptions) {
     }
     for (const schedule of Object.values(schedules)) {
       if (!schedule || typeof schedule.sessionID !== "string") continue
-      if (!ownsSchedule(schedule)) continue
-      const fireAt = schedule.resetAt + schedule.bufferMs
-      if (now() >= fireAt) {
+      if (now() >= schedule.fireAt) {
         void fireSchedule(schedule.sessionID)
       } else if (!timers.has(schedule.sessionID)) {
         scheduleTimer(schedule)
@@ -309,14 +337,37 @@ export function createAutoResumeController(options: ControllerOptions) {
     }
   }
 
+  /**
+   * OpenCode unloads a project after an hour without activity, long before most limits reset. While schedules wait, the
+   * timers of an unloaded project keep running, until a project that loads later takes over (`takeOver`).
+   */
+  function unload() {
+    if (timers.size === 0) return dispose()
+    waiting().add(dispose)
+  }
+
   syncFromDisk()
 
-  return { arm, cancel, status, list, onPrompt, syncFromDisk, dispose }
+  return { arm, cancel, status, list, onPrompt, syncFromDisk, dispose, unload }
+}
+
+/** Stops the timers that unloaded projects left running. Shared by every copy of this module in the server process. */
+function waiting(): Set<() => void> {
+  const key = Symbol.for("opencode-auto-resume.waiting")
+  const shared = globalThis as { [key: symbol]: Set<() => void> | undefined }
+  return (shared[key] ??= new Set())
+}
+
+export function takeOver() {
+  const previous = waiting()
+  previous.forEach((dispose) => dispose())
+  previous.clear()
 }
 
 export default {
   id: "opencode-auto-resume",
   async setup(ctx) {
+    takeOver()
     const controller = createAutoResumeController({
       locationDirectory: ctx.location?.directory,
       sendPrompt: async ({ sessionID, text, metadata }) => {
@@ -348,7 +399,7 @@ export default {
     })
 
     return async () => {
-      controller.dispose()
+      controller.unload()
       await promptHook.dispose()
       await rpc.dispose()
     }

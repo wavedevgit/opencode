@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { describe, test } from "node:test"
-import { createAutoResumeController, parseResetAt } from "./opencode-auto-resume.ts"
+import { createAutoResumeController, parseResetAt, takeOver } from "./opencode-auto-resume.ts"
 
 function makeTempState() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-auto-resume-test-"))
@@ -120,6 +120,65 @@ describe("opencode-auto-resume plugin", () => {
 
       c.onPrompt({ sessionID: "ses_manual", metadata: {} })
       assert.equal(c.status({ sessionID: "ses_manual" }).armed, false)
+      c.dispose()
+    } finally {
+      tmp.cleanup()
+    }
+  })
+
+  test("an unloaded project still fires its schedule", async () => {
+    const tmp = makeTempState()
+    try {
+      const sent = []
+      const c = createAutoResumeController({ statePath: tmp.statePath, sendPrompt: async (p) => sent.push(p) })
+      c.arm({ sessionID: "ses_unloaded", resetAt: Date.now() + 40, bufferMs: 0 })
+      c.unload()
+      await new Promise((r) => setTimeout(r, 150))
+      assert.equal(sent.length, 1)
+    } finally {
+      takeOver()
+      tmp.cleanup()
+    }
+  })
+
+  test("a project loaded later takes over, and only one of several fires", async () => {
+    const tmp = makeTempState()
+    try {
+      const sent = []
+      const make = (name, locationDirectory) =>
+        createAutoResumeController({ statePath: tmp.statePath, locationDirectory, sendPrompt: async () => sent.push(name) })
+      const old = make("old", "/tmp/a")
+      old.arm({ sessionID: "ses_shared", resetAt: Date.now() + 60, bufferMs: 0 })
+      old.unload()
+      takeOver()
+      const b = make("b", "/tmp/b")
+      const c = make("c", "/tmp/c")
+      await new Promise((r) => setTimeout(r, 200))
+      assert.equal(sent.length, 1)
+      assert.notEqual(sent[0], "old")
+      assert.deepEqual(fs.readdirSync(tmp.dir), ["auto-resume-state.json"])
+      b.dispose()
+      c.dispose()
+    } finally {
+      tmp.cleanup()
+    }
+  })
+
+  test("a failed prompt is kept for another try", async () => {
+    const tmp = makeTempState()
+    try {
+      const c = createAutoResumeController({
+        statePath: tmp.statePath,
+        logError: () => {},
+        sendPrompt: async () => {
+          throw new Error("offline")
+        },
+      })
+      c.arm({ sessionID: "ses_retry", resetAt: Date.now() + 10, bufferMs: 0 })
+      await new Promise((r) => setTimeout(r, 100))
+      const { armed, schedule } = c.status({ sessionID: "ses_retry" })
+      assert.equal(armed, true)
+      assert.equal(schedule.failures, 1)
       c.dispose()
     } finally {
       tmp.cleanup()
