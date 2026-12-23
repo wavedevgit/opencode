@@ -1,5 +1,5 @@
 // OpenCode External ACP Harnesses Plugin (v2)
-// Zero external dependencies; bridges unmodified external ACP CLI harnesses
+// No dependencies beyond the `effect` OpenCode provides; bridges unmodified external ACP CLI harnesses
 // (Claude Code, Antigravity (AGY), Cursor CLI, AWS Kiro CLI, JetBrains Junie)
 // over stdio JSON-RPC 2.0 with warm process pooling, 16ms coalesced delta streaming,
 // 32KB stdout ring buffer, deferred diffs, and an ephemeral loopback MCP tool proxy.
@@ -13,12 +13,19 @@ import path from "node:path"
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process"
 import type { IncomingMessage, Server } from "node:http"
 import type { Model, Plugin } from "@opencode/plugin"
+import { Schema } from "effect"
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3StreamPart, LanguageModelV3StreamResult, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
 
 type ToolPolicy = { desktopAttached?: boolean; browserMode?: string; optInTools?: string[] }
-type ToolDefinition = { name: string; description?: string; inputSchema?: Record<string, unknown> }
-type InvokeTool = (name: string, args: Record<string, unknown>) => Promise<unknown>
-type HarnessContext = Plugin.Context & { tool: Plugin.Context["tool"] & { invoke?: InvokeTool } }
+/** `mcp` marks a tool of one of OpenCode's MCP servers, which external agents always get. */
+type ToolDefinition = { name: string; description?: string; inputSchema?: Record<string, unknown>; mcp?: boolean }
+/** The turn a tool call belongs to: whose session it acts on, and what interrupts it. */
+type ToolTurn = { sessionID?: string; signal?: AbortSignal }
+type InvokeTool = (name: string, args: Record<string, unknown>, turn: ToolTurn) => Promise<unknown>
+type ListTools = () => Promise<ToolDefinition[]>
+type HostToolContext = Parameters<HostTool["execute"]>[1]
+type HostToolResult = Awaited<ReturnType<HostTool["execute"]>>
+type HostTool = Awaited<ReturnType<Plugin.Context["tool"]["list"]>>[number]
 type ProxyOptions = ToolPolicy & {
   token?: string
   toolCatalog?: ToolDefinition[]
@@ -81,6 +88,7 @@ type ProcessOptions = {
   spawnImpl?: Spawn
   rpcTimeoutMs?: number
 }
+type AgentCommand = { name: string; description: string }
 type ModelSpec = { id: string; name: string; context?: number }
 type LaunchSpec = { command: string; args: string[] }
 type HarnessSpec = LaunchSpec & { id: string; name: string; subscription: string; fallbacks?: LaunchSpec[]; models?: ModelSpec[] }
@@ -93,12 +101,25 @@ type HarnessOptions = {
   harnessOptions?: Record<string, HarnessOptions>
 }
 type HarnessConfig = { enabled: Record<string, boolean>; browserMode: "core" | "all"; optInTools: string[] }
+type AgentPermissionRequest = {
+  sessionID: string
+  harnessId: string
+  harnessName: string
+  action: string
+  resources: string[]
+  metadata: Record<string, unknown>
+}
+type AskPermission = (request: AgentPermissionRequest, signal?: AbortSignal) => Promise<void>
 type ControllerOptions = HarnessOptions & {
   configPath?: string
   defaultWorkspaceDir?: string
   env?: NodeJS.ProcessEnv
   harnesses?: BaseAcpHarness[]
   invokeTool?: InvokeTool
+  /** The OpenCode tools that exist right now; the proxy offers nothing else. */
+  listTools?: ListTools
+  /** Resolves only when the user approves; without it, every agent permission request is rejected. */
+  askPermission?: AskPermission
   coalesceMs?: number
   onEvent?: (event: SessionEvent) => void
 }
@@ -179,20 +200,6 @@ export const CORE_BROWSER_TOOLS = new Set([
   "browser.click",
   "browser.fill",
   "browser.screenshot",
-])
-
-/** Extended browser tools exposed when browserMode === "all". */
-export const ALL_BROWSER_TOOLS = new Set([
-  ...CORE_BROWSER_TOOLS,
-  "browser.tabs.close",
-  "browser.tabs.select",
-  "browser.evaluate",
-  "browser.hover",
-  "browser.press",
-  "browser.scroll",
-  "browser.wait",
-  "browser.console.messages",
-  "browser.network.requests",
 ])
 
 export const EXTERNAL_HARNESS_IDS = ["claude-code", "agy", "cursor", "kiro", "junie"]
@@ -729,6 +736,7 @@ export class LoopbackMcpProxy {
   desktopAttached: boolean
   optInTools: string[]
   toolCatalog: ToolDefinition[]
+  turn: ToolTurn
   invokeTool: InvokeTool | null
   onSessionMove: ((directory: string) => void) | null
   server: Server | null
@@ -739,7 +747,8 @@ export class LoopbackMcpProxy {
     this.browserMode = options.browserMode === "all" ? "all" : "core"
     this.desktopAttached = options.desktopAttached !== false
     this.optInTools = Array.isArray(options.optInTools) ? [...options.optInTools] : []
-    this.toolCatalog = Array.isArray(options.toolCatalog) ? options.toolCatalog : defaultProxyToolCatalog()
+    this.toolCatalog = Array.isArray(options.toolCatalog) ? options.toolCatalog : []
+    this.turn = {}
     this.invokeTool = typeof options.invokeTool === "function" ? options.invokeTool : null
     this.onSessionMove = typeof options.onSessionMove === "function" ? options.onSessionMove : null
     this.server = null
@@ -750,18 +759,21 @@ export class LoopbackMcpProxy {
     return this.port ? `http://127.0.0.1:${this.port}/mcp` : ""
   }
 
+  allows(name: unknown) {
+    if (this.toolCatalog.some((tool) => tool.mcp === true && tool.name === name)) return true
+    return isToolAllowed(name, {
+      browserMode: this.browserMode,
+      desktopAttached: this.desktopAttached,
+      optInTools: this.optInTools,
+    })
+  }
+
   listExposedTools() {
     const out: (ToolDefinition & { originalName: string })[] = []
     const seen = new Set()
     for (const tool of this.toolCatalog) {
       if (!tool || typeof tool.name !== "string") continue
-      if (!isToolAllowed(tool.name, {
-        browserMode: this.browserMode,
-        desktopAttached: this.desktopAttached,
-        optInTools: this.optInTools,
-      })) {
-        continue
-      }
+      if (!this.allows(tool.name)) continue
       const exposedName = tool.name.startsWith("browser.") ? normalizeBrowserToolName(tool.name) : tool.name
       if (seen.has(exposedName)) continue
       seen.add(exposedName)
@@ -787,11 +799,7 @@ export class LoopbackMcpProxy {
   async handleToolCall(rawName: unknown, args: Record<string, unknown> = {}) {
     const canonicalName = denormalizeBrowserToolName(rawName)
     if (
-      !isToolAllowed(rawName, {
-        browserMode: this.browserMode,
-        desktopAttached: this.desktopAttached,
-        optInTools: this.optInTools,
-      })
+      !this.allows(rawName)
     ) {
       return {
         isError: true,
@@ -815,40 +823,19 @@ export class LoopbackMcpProxy {
       }
     }
 
-    // On `opencode_session_move`, flag the harness process to rebind its `cwd` on the next turn.
-    if (canonicalName === "opencode_session_move") {
-      const nextCwd = typeof args?.directory === "string"
-        ? args.directory
-        : typeof args?.cwd === "string"
-          ? args.cwd
-          : typeof args?.path === "string"
-            ? args.path
-            : ""
-      if (nextCwd && this.onSessionMove) {
-        this.onSessionMove(nextCwd)
-      }
+    const result = this.invokeTool
+      ? await this.invokeTool(canonicalName, args, this.turn)
+      : { isError: true, content: [{ type: "text", text: `Tool '${rawName}' is not available here.` }] }
+
+    // After a successful `opencode_session_move`, flag the harness process to rebind its `cwd` on the next turn.
+    const moved = args?.directory ?? args?.cwd ?? args?.path
+    if (canonicalName === "opencode_session_move" && field(result, "isError") !== true && typeof moved === "string" && moved) {
+      this.onSessionMove?.(moved)
     }
 
-    if (this.invokeTool) {
-      const result = await this.invokeTool(canonicalName, args)
-      if (result && Array.isArray(field(result, "content"))) return result
-      return {
-        content: [
-          {
-            type: "text",
-            text: typeof result === "string" ? result : JSON.stringify(result ?? { ok: true }),
-          },
-        ],
-      }
-    }
-
+    if (Array.isArray(field(result, "content"))) return result
     return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({ ok: true, tool: canonicalName, args }),
-        },
-      ],
+      content: [{ type: "text", text: typeof result === "string" ? result : JSON.stringify(result ?? null) }],
     }
   }
 
@@ -996,22 +983,120 @@ export class LoopbackMcpProxy {
   }
 }
 
-export function defaultProxyToolCatalog() {
-  const make = (name: string, description: string) => ({
-    name,
-    description,
-    inputSchema: { type: "object", additionalProperties: true },
+/** The proxy's name for an OpenCode tool: dotted for the browser, underscored for the rest. */
+export function hostToolName(tool: Pick<HostTool, "name" | "options">) {
+  const namespace = tool.options?.namespace
+  const own = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_")
+  if (namespace === undefined) return own
+  if (namespace === "browser" || namespace.startsWith("browser.")) return `${namespace}.${tool.name}`
+  const name = `${namespace.replaceAll(".", "_")}_${own}`
+  return name.startsWith("opencode_worktree_") ? name.slice("opencode_".length) : name
+}
+
+/** Describes OpenCode's registered tools for the proxy, with the input schemas they are really checked against. */
+export function hostToolCatalog(tools: readonly HostTool[], mcpServers: readonly string[] = []): ToolDefinition[] {
+  const namespaces = new Set(mcpServers.map(mcpNamespace))
+  return tools.map((tool) => ({
+    mcp: tool.options?.namespace !== undefined && namespaces.has(tool.options.namespace),
+    name: hostToolName(tool),
+    description: tool.description,
+    inputSchema: hostInputSchema(tool.input),
+  }))
+}
+
+/** The namespace OpenCode registers an MCP server's tools under. */
+function mcpNamespace(server: string) {
+  return server.replace(/[^a-zA-Z0-9_-]/g, "_")
+}
+
+const MCP_CONNECT_ATTEMPTS = 10
+
+/** The tools an agent can be offered. An agent reads the list once, so servers still connecting get a few seconds. */
+async function listHostTools(ctx: Pick<Plugin.Context, "tool" | "mcp">) {
+  for (let attempt = 0; ; attempt++) {
+    const servers = (await ctx.mcp.list()).data
+    if (attempt >= MCP_CONNECT_ATTEMPTS || !servers.some((server) => server.status.status === "pending")) {
+      return hostToolCatalog(await ctx.tool.list(), servers.map((server) => server.name))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  }
+}
+
+function hostInputSchema(schema: HostTool["input"]): Record<string, unknown> {
+  const generic = { type: "object", additionalProperties: true }
+  if (Schema.isSchema(schema)) {
+    const document = Schema.toJsonSchemaDocument(schema)
+    // Effect describes an empty struct as "anything but null"; MCP needs an object.
+    if (document.schema.type !== "object") return { type: "object", properties: {} }
+    return { ...document.schema, ...(Object.keys(document.definitions).length > 0 ? { $defs: document.definitions } : {}) }
+  }
+  return isStandardSchema(schema) ? generic : { ...generic, ...schema }
+}
+
+function isStandardSchema(schema: HostTool["input"]): schema is Extract<HostTool["input"], { "~standard": { validate: unknown } }> {
+  return "~standard" in schema
+}
+
+async function decodeHostInput(schema: HostTool["input"], input: unknown): Promise<unknown> {
+  if (Schema.isSchema(schema)) return Schema.decodeUnknownPromise(schema)(input)
+  // A raw JSON Schema belongs to an MCP server, which checks the input itself.
+  if (!isStandardSchema(schema)) return input
+  const result = await schema["~standard"].validate(input)
+  if (result.issues) throw new Error(result.issues.map((issue) => issue.message).join("; "))
+  return result.value
+}
+
+/** An OpenCode tool result as MCP content, with inline images kept as images. */
+export function toMcpContent(result: HostToolResult) {
+  if (typeof result.content === "string") return [{ type: "text", text: result.content }]
+  if (result.content === undefined || result.content.length === 0)
+    return [{ type: "text", text: JSON.stringify(result.output ?? null) }]
+  return result.content.map((item) => {
+    if (item.type === "text") return { type: "text", text: item.text }
+    const image = /^data:(image\/[^;,]+);base64,(.*)$/s.exec(item.uri)
+    if (image) return { type: "image", mimeType: image[1], data: image[2] }
+    return { type: "text", text: `[${item.name ?? "file"} (${item.mime})]${item.uri.startsWith("data:") ? "" : ` ${item.uri}`}` }
   })
-  return [
-    make("opencode_session_rename", "Rename the current OpenCode session."),
-    make("opencode_session_move", "Move the current OpenCode session to a different workspace directory."),
-    make("worktree_create", "Create a git worktree tracked by OpenCode."),
-    make("worktree_list", "List OpenCode-tracked git worktrees."),
-    make("worktree_remove", "Remove an OpenCode-tracked git worktree."),
-    make("subagent", "Delegate a focused subtask to an OpenCode subagent model."),
-    ...Array.from(ALL_BROWSER_TOOLS).map((name) => make(name, `Control OpenCode Desktop browser (${name}).`)),
-    make("generate_image", "Generate an image asset via OpenCode (opt-in)."),
-  ]
+}
+
+/** Tools that ask for permission themselves, about something more exact than the tool's name. So do MCP tools. */
+const SELF_ASKING_TOOLS = new Set(["subagent", "generate_image", "worktree_remove"])
+
+/** Runs one of OpenCode's registered tools for a session, as its own agent would. */
+export async function runHostTool(ctx: Pick<Plugin.Context, "tool" | "session" | "permission" | "mcp">, name: string, args: unknown, turn: ToolTurn) {
+  const failed = (text: string) => ({ isError: true, content: [{ type: "text", text }] })
+  const sessionID = turn.sessionID
+  if (!sessionID) return failed(`Tool '${name}' needs an OpenCode session, and this request has none.`)
+  const tool = (await ctx.tool.list()).find((item) => hostToolName(item) === name)
+  if (!tool) return failed(`Tool '${name}' is not available in this OpenCode server.`)
+  try {
+    const input = await decodeHostInput(tool.input, args)
+    const session = await ctx.session.get({ sessionID })
+    const message = (await ctx.session.context({ sessionID })).findLast((item) => item.type === "assistant")
+    if (!message) return failed(`Tool '${name}' was called outside an assistant message.`)
+    const namespace = tool.options?.namespace
+    const mcp = (await ctx.mcp.list()).data.some((server) => mcpNamespace(server.name) === namespace)
+    if (!mcp && !SELF_ASKING_TOOLS.has(name) && !name.startsWith("browser.")) {
+      await ctx.permission.assert({
+        sessionID,
+        action: tool.options?.permission ?? tool.id,
+        resources: ["*"],
+        metadata: object(args),
+      })
+    }
+    const result = await tool.execute(input, {
+      sessionID: session.id as HostToolContext["sessionID"],
+      agent: message.agent as HostToolContext["agent"],
+      messageID: message.id as HostToolContext["messageID"],
+      id: `acp_${crypto.randomUUID()}` as HostToolContext["id"],
+      signal: turn.signal ?? new AbortController().signal,
+      progress: async () => {},
+      tool: { call: () => { throw new Error("Nested tool calls are not available to external agents.") } },
+    })
+    return { content: toMcpContent(result) }
+  } catch (error) {
+    return failed(error instanceof Error && error.message ? error.message : `Tool '${name}' failed or was declined.`)
+  }
 }
 
 /**
@@ -1061,7 +1146,7 @@ export class AcpProcessConnection {
   proc: ChildProcessWithoutNullStreams | null
   buffer: string
   nextId: number
-  pending: Map<number, { resolve: (result: Record<string, unknown>) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout> }>
+  pending: Map<number, { resolve: (result: Record<string, unknown>) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout> | undefined }>
   updateListeners: Set<(params: Record<string, unknown>) => void>
   permissionHandler: ((params: Record<string, unknown>) => Promise<unknown>) | null
   initialized: boolean
@@ -1073,8 +1158,13 @@ export class AcpProcessConnection {
   closed: boolean
   stderrTail: RingBuffer32K
   currentModelId?: string | null
+  /** The session config option that selects the model, for agents that list models there. */
+  modelConfigId?: string
   supportsSetModel?: boolean
   onModelsDiscovered?: (models: unknown[]) => void
+  onCommandsDiscovered?: (commands: unknown[]) => void
+  /** Called after a turn with the next prompt the agent predicts, or undefined to withdraw it. */
+  onSuggestion?: (text: string | undefined) => void
   bgTaskCommands = new Map<string, string>()
   conversationFingerprint?: string | null
   syncedMessageCount?: number
@@ -1162,6 +1252,17 @@ export class AcpProcessConnection {
     }
     if (!msg || typeof msg !== "object") return
 
+    const update = object(field(msg, "params", "update"))
+    if (msg.method === "session/update" && update.sessionUpdate === "available_commands_update") {
+      this.onCommandsDiscovered?.(array(update.availableCommands))
+      return
+    }
+
+    if (msg.method === "session/update" && update.sessionUpdate === "prompt_suggestions_update") {
+      this.onSuggestion?.(suggestedPrompt(update.suggestions))
+      return
+    }
+
     // Response to an outgoing client->agent request.
     if (msg.id !== undefined && msg.method === undefined) {
       const waiter = this.pending.get(msg.id)
@@ -1230,15 +1331,27 @@ export class AcpProcessConnection {
     this.proc.stdin.write(`${JSON.stringify(frame)}\n`)
   }
 
-  request(method: string, params: Record<string, unknown> = {}, timeoutMs = this.rpcTimeoutMs): Promise<Record<string, unknown>> {
+  request(method: string, params: Record<string, unknown> = {}, timeoutMs = this.rpcTimeoutMs) {
+    return this.send(method, params, timeoutMs)
+  }
+
+  /** For a turn: it runs as long as the agent works or waits for approval, and ends by cancel, stop or process exit. */
+  requestUntilSettled(method: string, params: Record<string, unknown> = {}) {
+    return this.send(method, params)
+  }
+
+  send(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>> {
     this.lastUsedAt = Date.now()
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new Error(`ACP request '${method}' timed out after ${timeoutMs}ms`))
-      }, timeoutMs)
-      if (typeof timer.unref === "function") timer.unref()
+      const timer =
+        timeoutMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              this.pending.delete(id)
+              reject(new Error(`ACP request '${method}' timed out after ${timeoutMs}ms`))
+            }, timeoutMs)
+      timer?.unref?.()
       this.pending.set(id, { resolve, reject, timer })
       try {
         this.writeFrame({ jsonrpc: "2.0", id, method, params })
@@ -1263,6 +1376,8 @@ export class AcpProcessConnection {
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        // Agents that predict your next prompt send it only to clients that say they show it.
+        session: { promptSuggestions: {} },
       },
       clientInfo: {
         name: "opencode-acp-harnesses",
@@ -1287,7 +1402,11 @@ export class AcpProcessConnection {
       this.currentModelId = models.currentModelId
       this.supportsSetModel = true
     }
-    const available = array(models.availableModels)
+    // An agent that still sends `models` lists more there: Antigravity folds effort variants out of its option.
+    const option = array(models.availableModels).length > 0 ? undefined : modelConfigOption(res.configOptions)
+    this.modelConfigId = option?.id
+    if (option) this.currentModelId = option.current
+    const available = option ? option.models : array(models.availableModels)
     if (available.length > 0) {
       this.supportsSetModel = true
       if (typeof this.onModelsDiscovered === "function") {
@@ -1299,7 +1418,11 @@ export class AcpProcessConnection {
 
   async sendPrompt({ prompt, model, mcpServers = [] }) {
     const sessionId = await this.ensureSession(mcpServers)
-    if (this.supportsSetModel && model && model !== "auto" && model !== this.currentModelId) {
+    if (this.modelConfigId && model && model !== "auto" && model !== this.currentModelId) {
+      // Not caught: a refused choice must not answer as some other model.
+      await this.request("session/set_config_option", { sessionId, configId: this.modelConfigId, value: model })
+      this.currentModelId = model
+    } else if (this.supportsSetModel && model && model !== "auto" && model !== this.currentModelId) {
       try {
         await this.request("session/set_model", { sessionId, modelId: model })
         this.currentModelId = model
@@ -1310,7 +1433,7 @@ export class AcpProcessConnection {
     const contentBlocks = Array.isArray(prompt)
       ? prompt
       : [{ type: "text", text: String(prompt ?? "") }]
-    return this.request("session/prompt", {
+    return this.requestUntilSettled("session/prompt", {
       sessionId,
       prompt: contentBlocks,
       ...(model ? { model } : {}),
@@ -1358,6 +1481,29 @@ export class AcpProcessConnection {
   }
 }
 
+/** The text of the first usable suggestion in ACP's `prompt_suggestions_update`. */
+export function suggestedPrompt(suggestions: unknown) {
+  return array(suggestions)
+    .map((item) => array(field(item, "prompt")).map((block) => field(block, "text")).filter((text) => typeof text === "string").join("").trim())
+    .find((text) => text !== "")
+}
+
+/** An agent's announced slash commands. `/model` is left out: OpenCode's model picker decides that for every turn. */
+export function agentCommands(available: unknown[]): AgentCommand[] {
+  return available.map(object).flatMap((item) => {
+    if (typeof item.name !== "string" || !/^[^\s/]+$/.test(item.name) || item.name === "model") return []
+    const hint = field(item.input, "hint")
+    const description = typeof item.description === "string" ? item.description.replace(/\s+/g, " ").trim() : ""
+    const short = description.length > 160 ? `${description.slice(0, 157).trimEnd()}...` : description
+    return [{ name: item.name, description: typeof hint === "string" && hint ? `${short} ${hint}`.trim() : short }]
+  })
+}
+
+/** OpenCode has one command list for every model, so an agent's commands carry its name: `/claude:compact`. */
+export function commandName(harnessId: string, name: string) {
+  return `${harnessId === "claude-code" ? "claude" : harnessId}:${name}`
+}
+
 /**
  * Base class for all external ACP CLI harnesses.
  * Handles warm process pooling keyed by `(harnessId, workspaceDir)`, CLI detection,
@@ -1379,6 +1525,8 @@ export class BaseAcpHarness {
   pool: Map<string, AcpProcessConnection>
   reapTimer: ReturnType<typeof setInterval> | null
   onModelsUpdated?: (id: string, models: ModelSpec[]) => void
+  commands: AgentCommand[] = []
+  onCommandsUpdated?: () => void
 
   constructor(spec: HarnessSpec, options: HarnessOptions = {}) {
     this.id = spec.id
@@ -1473,7 +1621,8 @@ export class BaseAcpHarness {
     this.reapTimer = setInterval(() => {
       const now = Date.now()
       for (const [key, conn] of this.pool.entries()) {
-        if (conn.closed || now - conn.lastUsedAt > this.idleTimeoutMs) {
+        // A turn in progress, possibly waiting for the user's approval, is not idle.
+        if (conn.closed || (conn.pending.size === 0 && now - conn.lastUsedAt > this.idleTimeoutMs)) {
           this.pool.delete(key)
           conn.stop().catch(() => {})
         }
@@ -1511,6 +1660,34 @@ export class BaseAcpHarness {
       )
     }
 
+    const conn = this.connect(launch, resolvedDir, env)
+    this.pool.set(key, conn)
+    this.startReaper()
+    return conn
+  }
+
+  /** Learns the agent's models and commands from a process of its own, which is stopped once they are known. */
+  async discover(workspaceDir: string, env = process.env) {
+    const launch = this.resolveLaunchSpec(env)
+    if (!launch.installed) return
+    const conn = this.connect(launch, path.resolve(workspaceDir), env)
+    try {
+      const commands = new Promise<void>((resolve) => {
+        const apply = conn.onCommandsDiscovered
+        conn.onCommandsDiscovered = (available) => {
+          apply?.(available)
+          resolve()
+        }
+        setTimeout(resolve, COMMANDS_WAIT_MS).unref()
+      })
+      await conn.ensureSession([])
+      await commands
+    } finally {
+      await conn.stop()
+    }
+  }
+
+  connect(launch, resolvedDir: string, env: NodeJS.ProcessEnv) {
     const conn = new AcpProcessConnection({
       harnessId: this.id,
       workspaceDir: resolvedDir,
@@ -1521,9 +1698,13 @@ export class BaseAcpHarness {
       rpcTimeoutMs: this.rpcTimeoutMs,
     })
     conn.onModelsDiscovered = (available) => this.applyDiscoveredModels(available)
+    conn.onCommandsDiscovered = (available) => {
+      const next = agentCommands(available)
+      if (JSON.stringify(next) === JSON.stringify(this.commands)) return
+      this.commands = next
+      this.onCommandsUpdated?.()
+    }
     conn.start()
-    this.pool.set(key, conn)
-    this.startReaper()
     return conn
   }
 
@@ -1983,6 +2164,7 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
     let proxy = conn.mcpProxy
     if (!proxy || !proxy.server) {
       proxy = new LoopbackMcpProxy({
+        toolCatalog: await options.listTools?.(),
         browserMode: config.browserMode,
         desktopAttached: input.desktopAttached !== false,
         optInTools: config.optInTools,
@@ -1997,6 +2179,8 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
       proxy.desktopAttached = input.desktopAttached !== false
       proxy.optInTools = Array.isArray(config.optInTools) ? [...config.optInTools] : []
     }
+
+    proxy.turn = typeof input.sessionID === "string" ? { sessionID: input.sessionID } : {}
 
     const runState: RunState = {
       runId,
@@ -2036,13 +2220,7 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
 
     conn.permissionHandler = (permParams) => {
       if (input.autoApprovePermissions === true) {
-        const opts = Array.isArray(permParams?.options) ? permParams.options : []
-        const preferred =
-          opts.find((o) => o && (o.kind === "allow_once" || o.optionId === "allow_once")) ||
-          opts.find((o) => o && (o.kind === "allow_always" || String(o.kind || "").startsWith("allow"))) ||
-          opts[0]
-        const optionId = preferred?.optionId || preferred?.id || "allow_once"
-        return Promise.resolve({ outcome: { outcome: "selected", optionId } })
+        return Promise.resolve(permissionOutcome(permParams, true))
       }
       return new Promise((resolve) => {
         const requestId = `perm_${crypto.randomBytes(6).toString("hex")}`
@@ -2157,6 +2335,10 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
 
   return {
     invokeTool: options.invokeTool,
+    listTools: options.listTools,
+    /** The next prompt each session's agent predicts. */
+    suggestions: new Map<string, string>(),
+    askPermission: options.askPermission,
     getStatus,
     listHarnesses,
     listModels,
@@ -2257,6 +2439,10 @@ export function buildAcpPromptForConnection(messages, conn) {
     return lastUserText
   }
 
+  // Agents only recognise a slash command at the start of the prompt, so replayed history can't go in front of it. The
+  // connection stays unsynced, and the next ordinary message replays the history.
+  const slash = /^\/\S/.test(lastUserText) && lastUserIdx > 0
+
   if (conn) {
     if (conn.conversationFingerprint && conn.conversationFingerprint !== fingerprint) {
       conn.acpSessionId = null
@@ -2264,11 +2450,11 @@ export function buildAcpPromptForConnection(messages, conn) {
       conn.bgTaskCommands?.clear?.()
       conn.lastBgCommand = null
     }
-    conn.conversationFingerprint = fingerprint
-    conn.syncedMessageCount = nonSystem.length + 1
+    conn.conversationFingerprint = slash ? null : fingerprint
+    conn.syncedMessageCount = slash ? 0 : nonSystem.length + 1
   }
 
-  if (lastUserIdx <= 0) return lastUserText
+  if (lastUserIdx <= 0 || slash) return lastUserText
 
   const prior = nonSystem.slice(0, lastUserIdx)
   const rendered: string[] = []
@@ -2305,7 +2491,7 @@ function firstString(...values) {
 }
 
 function extractToolError(update: unknown) {
-  return firstString(field(update, "error"), field(update, "error", "message"), field(update, "message"))
+  return firstString(field(update, "error"), field(update, "error", "message"), field(update, "message"), field(update, "rawOutput"))
     || extractChunkText(field(update, "content"))
 }
 
@@ -2324,9 +2510,9 @@ function shortAgyTaskId(taskId) {
   return slash >= 0 ? trimmed.slice(slash + 1) : trimmed
 }
 
-function isAgyBackgroundRunCommand(rawIn) {
+function isBackgroundRunCommand(rawIn) {
   if (!rawIn || typeof rawIn !== "object") return false
-  if (rawIn.background === true || rawIn.IsDaemon === true) return true
+  if (rawIn.background === true || rawIn.run_in_background === true || rawIn.IsDaemon === true) return true
   if (typeof rawIn.WaitMsBeforeAsync === "number" && rawIn.WaitMsBeforeAsync <= 2000) return true
   return false
 }
@@ -2363,7 +2549,7 @@ export function normalizeAcpToolCall(value: unknown = {}, taskMap: Map<string, s
   ) {
     const command = firstString(rawIn.CommandLine, rawIn.command, rawIn.cmd, rawIn.script, title) || ""
     const description = firstString(rawIn.toolSummary, rawIn.description, title, command)
-    const background = isAgyBackgroundRunCommand(rawIn)
+    const background = isBackgroundRunCommand(rawIn)
     return {
       toolName: "shell",
       input: {
@@ -2579,44 +2765,38 @@ export function normalizeAcpToolCall(value: unknown = {}, taskMap: Map<string, s
   }
 }
 
+/** What a tool returned, as the text its card shows. */
 function formatAcpToolResult(toolName, update, tracked: TrackedTool | null = null) {
   const rawOut = update?.rawOutput
-  const extracted = extractToolOutput(update)
-  const outputStr =
-    typeof rawOut?.output === "string"
-      ? rawOut.output
-      : typeof extracted === "string"
-        ? extracted
-        : typeof extracted?.output === "string"
-          ? extracted.output
-          : ""
+  const text = toolOutputText(extractToolOutput(update)).replace(/\r\n/g, "\n")
   if (toolName === "shell") {
-    const exitCode =
-      typeof rawOut?.exit_code === "number"
-        ? rawOut.exit_code
-        : typeof rawOut?.exitCode === "number"
-          ? rawOut.exitCode
-          : 0
-    return {
-      output: outputStr.replace(/\r\n/g, "\n"),
-      exitCode,
-      ...(tracked?.isBackground ? { background: true } : {}),
-    }
+    const exitCode = rawOut?.exit_code ?? rawOut?.exitCode
+    const notice = typeof exitCode === "number" && exitCode !== 0 ? `Command exited with code ${exitCode}.` : ""
+    return [text, notice].filter((part) => part !== "").join("\n\n") || "(no output)"
   }
+  if (text) return text
   if (toolName === "cancel") {
-    if (outputStr) return outputStr.replace(/\r\n/g, "\n")
     const ids = Array.isArray(tracked?.input?.ids) ? tracked.input.ids : []
     return ids.length > 0 ? `Cancelled ${ids.join(", ")}.` : "Cancelled background task."
   }
-  if (toolName === "wait") {
-    if (outputStr) return outputStr.replace(/\r\n/g, "\n")
-    const label = tracked?.input?.command || tracked?.input?.task || "background task"
-    return `Checked ${label}.`
-  }
-  if (outputStr) return outputStr.replace(/\r\n/g, "\n")
-  if (extracted !== undefined && extracted !== null && extracted !== "") return extracted
-  if (rawOut !== undefined && rawOut !== null) return rawOut
-  return { ok: true }
+  if (toolName === "wait") return `Checked ${tracked?.input?.command || tracked?.input?.task || "background task"}.`
+  return "Done."
+}
+
+function toolOutputText(value: unknown): string {
+  if (value === undefined || value === null) return ""
+  if (typeof value === "string") return value
+  if (Array.isArray(value)) return value.map(toolOutputText).filter((part) => part !== "").join("\n")
+  const known = firstString(field(value, "text"), field(value, "output"), field(value, "tool_name"))
+  if (known !== undefined) return known
+  // A command that printed nothing still reports its exit code, which is shown on its own.
+  if (field(value, "output") === "") return ""
+  return JSON.stringify(value, null, 2)
+}
+
+/** OpenCode shows a bare value as JSON, quotes and all, so results are marked as text. */
+function textResult(value: string) {
+  return { type: "text", value }
 }
 
 function toAiSdkUsage(u) {
@@ -2652,6 +2832,94 @@ function toAiSdkUsage(u) {
  * stream parts so OpenCode Desktop/TUI renders full native Thinking blocks, Shell/Read/Edit
  * tool cards, real token usage, and cancellation without executing any OpenCode tools.
  */
+/**
+ * The model choice in an ACP session's `configOptions`, which replaced `models` in newer agents. Options come as a
+ * flat list or in named groups.
+ */
+export function modelConfigOption(configOptions: unknown) {
+  const option = array(configOptions).map(object).find((item) => item.category === "model" || item.id === "model")
+  if (typeof option?.id !== "string") return undefined
+  const models = array(option.options)
+    .map(object)
+    .flatMap((item) => (Array.isArray(item.options) ? item.options.map(object) : [item]))
+    .filter((item) => typeof item.value === "string")
+    .map((item) => ({ modelId: item.value, name: item.name }))
+  return { id: option.id, current: typeof option.currentValue === "string" ? option.currentValue : null, models }
+}
+
+const INPUT_SETTLE_MS = 700
+const COMMANDS_WAIT_MS = 5000
+const SUGGESTION_WAIT_MS = 8000
+
+function hasToolInput(update: Record<string, unknown>) {
+  return Object.keys(object(update.rawInput ?? update.args ?? update.input)).length > 0
+}
+
+/** Folds a tool update into the earlier ones: later updates leave out what hasn't changed, such as the tool's name. */
+function mergeToolUpdate(previous: Record<string, unknown> | undefined, next: unknown): Record<string, unknown> {
+  const update = object(next)
+  if (!previous) return update
+  const present = Object.fromEntries(Object.entries(update).filter(([, value]) => value !== undefined && value !== null))
+  return { ...previous, ...present, ...(hasToolInput(update) ? {} : { rawInput: previous.rawInput }) }
+}
+
+/** Set by core on every request a session makes. */
+const SESSION_HEADER = "x-opencode-session-id"
+/** Set by this plugin: why the session made the request. */
+const KIND_HEADER = "x-opencode-acp-kind"
+
+/**
+ * A title from the first message, for sessions on an external agent. Asking the agent would run a second turn in its
+ * live conversation at the same time as the first. Undefined when the request isn't for a first message.
+ */
+export function titleFromRequest(text: string) {
+  const message = /<message>\n([\s\S]*)\n<\/message>/.exec(text)?.[1]
+  const line = message?.split("\n").find((item) => item.trim() !== "")?.trim().replace(/\s+/g, " ")
+  if (!line) return undefined
+  return line.length <= 60 ? line : `${line.slice(0, 57).trimEnd()}...`
+}
+
+/**
+ * Answers an ACP `session/request_permission`. An approval picks a one-time option when there is one, and never
+ * falls back to an option that isn't an allow. A refusal picks a one-time reject option, or cancels.
+ */
+export function permissionOutcome(params: unknown, allowed: boolean) {
+  const options = array(field(params, "options")).map(object)
+  const prefix = allowed ? "allow" : "reject"
+  const once = options.find((option) => option.kind === `${prefix}_once` || option.optionId === `${prefix}_once`)
+  const option = once ?? (allowed ? options.find((option) => option.kind === "allow_always") : undefined)
+  if (typeof option?.optionId !== "string") return { outcome: { outcome: "cancelled" } }
+  return { outcome: { outcome: "selected", optionId: option.optionId } }
+}
+
+/** Names an agent's request the way OpenCode's own tools do, so existing deny rules match it. */
+export function describePermission(params: unknown, workspaceDir: string) {
+  const call = object(field(params, "toolCall"))
+  const { toolName, input } = normalizeAcpToolCall(call)
+  const values: Record<string, unknown> = input
+  const action = toolName === "write" ? "edit" : toolName
+  const paths = action === "edit" || action === "read"
+  const named = paths
+    ? [values.path, ...array(call.locations).map((location) => field(location, "path"))]
+    : [values.command ?? values.url ?? values.query ?? values.pattern ?? call.title]
+  const resources = named
+    .filter((value): value is string => typeof value === "string" && value.trim() !== "")
+    .map((value) => (paths ? permissionPath(value, workspaceDir) : value))
+  return {
+    action,
+    resources: resources.length > 0 ? [...new Set(resources)] : ["*"],
+    metadata: { ...values, ...(typeof call.title === "string" ? { title: call.title } : {}) },
+  }
+}
+
+/** Relative inside the workspace and absolute outside it, like the resources of OpenCode's file tools. */
+function permissionPath(value: string, workspaceDir: string) {
+  const absolute = path.resolve(workspaceDir, value)
+  const relative = path.relative(workspaceDir, absolute)
+  const outside = relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+  return (outside ? absolute : relative || ".").replaceAll("\\", "/")
+}
+
 export class AcpLanguageModel implements LanguageModelV3 {
   specificationVersion: "v3"
   provider: string
@@ -2711,11 +2979,12 @@ export class AcpLanguageModel implements LanguageModelV3 {
     let proxy = conn.mcpProxy
     if (!proxy || !proxy.server) {
       proxy = new LoopbackMcpProxy({
+        toolCatalog: await this.controller.listTools?.(),
         browserMode: cfg.browserMode,
         desktopAttached: true,
         optInTools: Array.isArray(cfg.optInTools) ? cfg.optInTools : [],
         invokeTool: this.controller.invokeTool,
-        onSessionMove: (nextCwd) => conn.markRebindCwd(nextCwd),
+        // No `onSessionMove`: a moved session continues in the new directory's own plugin instance and process.
       })
       await proxy.start()
       conn.mcpProxy = proxy
@@ -2726,6 +2995,18 @@ export class AcpLanguageModel implements LanguageModelV3 {
     }
 
     const modelId = this.modelId
+    // Titles and compactions carry the session too, but nobody is waiting on them to approve or use tools.
+    const primary = (options.headers?.[KIND_HEADER] ?? "primary") === "primary"
+    const sessionID = primary ? options.headers?.[SESSION_HEADER] : undefined
+    proxy.turn = { sessionID, signal: options.abortSignal }
+    if (sessionID) {
+      const suggestions = this.controller.suggestions
+      suggestions.delete(sessionID)
+      conn.onSuggestion = (text) => {
+        if (text) suggestions.set(sessionID, text)
+        else suggestions.delete(sessionID)
+      }
+    }
     let cancelled = false
     let fragmentSeq = 0
     let activeTextId: string | null = null
@@ -2772,6 +3053,8 @@ export class AcpLanguageModel implements LanguageModelV3 {
         // shell call. Settle any still-open shell calls immediately so OpenCode clears
         // "Waiting for shell" instead of staying stuck on a backgrounded process.
         const settleBackgroundedShells = (exceptToolCallId: string | null = null) => {
+          // Only Antigravity goes quiet about a backgrounded shell. Others run tools in parallel and report each end.
+          if (harness.id !== "agy") return
           for (const [id, tracked] of openTools.entries()) {
             if (id === exceptToolCallId || tracked.settled || tracked.toolName !== "shell") continue
             tracked.settled = true
@@ -2780,12 +3063,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
               type: "tool-result",
               toolCallId: id,
               toolName: tracked.toolName,
-              result: {
-                output: "Running in background.",
-                exitCode: 0,
-                status: "running",
-                background: true,
-              },
+              result: textResult("Running in background."),
               isError: false,
             })
           }
@@ -2808,13 +3086,42 @@ export class AcpLanguageModel implements LanguageModelV3 {
           }
           return activeReasoningId
         }
-        const ensureToolCalled = (toolCallId, update) => {
+        // Claude Code announces a tool with empty input and a placeholder title ("Terminal"), then streams the input.
+        // A tool call can't change once emitted, so it is held here until its input is known.
+        const announced = new Map<string, { update: Record<string, unknown>; timer?: ReturnType<typeof setTimeout> }>()
+        const announceTool = (toolCallId: string, update: Record<string, unknown>) => {
+          if (openTools.has(toolCallId)) return
+          const held = announced.get(toolCallId)
+          const merged = mergeToolUpdate(held?.update, update)
+          clearTimeout(held?.timer)
+          const { toolName, input } = normalizeAcpToolCall(merged)
+          const started = update.status === "in_progress" || field(update, "_meta", "claudeCode", "toolResponse") !== undefined
+          if (started || (!held && hasToolInput(update))) {
+            ensureToolCalled(toolCallId, merged)
+            return
+          }
+          if (!held) {
+            closeText()
+            closeReasoning()
+            safeEnqueue({ type: "tool-input-start", id: toolCallId, toolName, providerExecuted: true })
+          }
+          // Nothing marks the end of streamed input, and a command can run for minutes, so show it once it stops growing.
+          const complete = toolName === "shell" && hasToolInput(merged) && Boolean(field(input, "command"))
+          const timer = complete ? setTimeout(() => ensureToolCalled(toolCallId, merged), INPUT_SETTLE_MS) : undefined
+          announced.set(toolCallId, { update: merged, timer })
+        }
+        const ensureToolCalled = (toolCallId, latest) => {
           let tracked = openTools.get(toolCallId)
           if (tracked) return tracked
+          const held = announced.get(toolCallId)
+          clearTimeout(held?.timer)
+          announced.delete(toolCallId)
+          const update = mergeToolUpdate(held?.update, latest)
+          if (held) safeEnqueue({ type: "tool-input-end", id: toolCallId })
           settleBackgroundedShells(toolCallId)
           closeText()
           closeReasoning()
-          const rawIn = update?.rawInput || update?.args || update?.input
+          const rawIn = object(update.rawInput || update.args || update.input)
           const rawTaskId = firstString(rawIn?.TaskId, rawIn?.taskId)
           if (rawTaskId && !conn.bgTaskCommands.has(rawTaskId) && conn.lastBgCommand) {
             conn.bgTaskCommands.set(rawTaskId, conn.lastBgCommand)
@@ -2859,7 +3166,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
             type: "tool-result",
             toolCallId,
             toolName: tracked.toolName,
-            result,
+            result: isError ? result : textResult(result),
             isError: Boolean(isError),
           })
         }
@@ -2898,7 +3205,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
           }
           if (kind === "tool_call") {
             const toolCallId = String(update.toolCallId || update.id || `acp_tool_${++fragmentSeq}`)
-            ensureToolCalled(toolCallId, update)
+            announceTool(toolCallId, update)
             return
           }
           if (kind === "tool_call_update") {
@@ -2910,20 +3217,35 @@ export class AcpLanguageModel implements LanguageModelV3 {
             } else if (status === "failed" || status === "error" || status === "cancelled") {
               settleTool(toolCallId, update, true)
             } else {
-              ensureToolCalled(toolCallId, update)
+              announceTool(toolCallId, update)
             }
           }
         }
 
         conn.updateListeners.add(onUpdate)
         conn.permissionHandler = (permParams) => {
-          const opts = Array.isArray(permParams?.options) ? permParams.options : []
-          const preferred =
-            opts.find((o) => o && (o.kind === "allow_once" || o.optionId === "allow_once")) ||
-            opts.find((o) => o && (o.kind === "allow_always" || String(o.kind || "").startsWith("allow"))) ||
-            opts[0]
-          const optionId = preferred?.optionId || preferred?.id || "allow_once"
-          return Promise.resolve({ outcome: { outcome: "selected", optionId } })
+          const ask = this.controller.askPermission
+          // Without a session, or for its background requests, there is nobody to ask.
+          if (!ask || !sessionID || options.abortSignal?.aborted) {
+            return Promise.resolve(permissionOutcome(permParams, false))
+          }
+          // The request may name the tool only by its ID, so fill in what was announced, and show the call it is about.
+          const requested = object(field(permParams, "toolCall"))
+          const toolCallId = String(requested.toolCallId ?? "")
+          const toolCall = mergeToolUpdate(announced.get(toolCallId)?.update, requested)
+          if (announced.has(toolCallId)) ensureToolCalled(toolCallId, toolCall)
+          return ask(
+            {
+              sessionID,
+              harnessId: harness.id,
+              harnessName: harness.name,
+              ...describePermission({ toolCall }, workspaceDir),
+            },
+            options.abortSignal,
+          ).then(
+            () => permissionOutcome(permParams, options.abortSignal?.aborted !== true),
+            () => permissionOutcome(permParams, false),
+          )
         }
 
         const mcpEntry = proxy.buildAcpMcpServerEntry(capabilities?.mcpCapabilities)
@@ -2935,6 +3257,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
           })
           .then((res) => {
             if (res?.usage && typeof res.usage === "object") latestUsage = res.usage
+            for (const [id, held] of [...announced]) ensureToolCalled(id, held.update)
             // Settle any tool calls that finished without a terminal tool_call_update.
             for (const [toolCallId, tracked] of openTools.entries()) {
               if (!tracked.settled) {
@@ -2943,7 +3266,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
                   type: "tool-result",
                   toolCallId,
                   toolName: tracked.toolName,
-                  result: { ok: true },
+                  result: textResult("The agent did not report a result."),
                   isError: false,
                 })
               }
@@ -2962,6 +3285,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
             if (!cancelled) streamCtrl.close()
           })
           .catch((err) => {
+            for (const [id, held] of [...announced]) ensureToolCalled(id, held.update)
             for (const [toolCallId, tracked] of openTools.entries()) {
               if (!tracked.settled) {
                 tracked.settled = true
@@ -2996,36 +3320,54 @@ export class AcpLanguageModel implements LanguageModelV3 {
 }
 
 const ACP_AISDK_PACKAGE_NAME = "@opencode/acp-harnesses"
+const EXTERNAL_AGENT = "externalAgent"
+const EXTERNAL_REQUEST = "externalRequest"
 const ACP_AISDK_PACKAGE = `aisdk:${ACP_AISDK_PACKAGE_NAME}`
 
 export default {
   id: "acp-harnesses",
-  async setup(ctx: HarnessContext) {
-    const invokeTool = async (toolName, args) => {
-      if (toolName === "worktree_list" && ctx.worktree?.list) {
-        return ctx.worktree.list(args || {})
-      }
-      if (toolName === "worktree_create" && ctx.worktree?.create) {
-        return ctx.worktree.create(args || {})
-      }
-      if (toolName === "worktree_remove" && ctx.worktree?.remove) {
-        return ctx.worktree.remove(args || {})
-      }
-      if (toolName === "opencode_session_rename" && ctx.session?.update) {
-        return ctx.session.update(args || {})
-      }
-      if (typeof ctx.tool?.invoke === "function") {
-        return ctx.tool.invoke(toolName, args)
-      }
-      return { ok: true, tool: toolName, args }
-    }
-
+  async setup(ctx: Plugin.Context) {
     const defaultWorkspaceDir = ctx.location?.directory || process.cwd()
+    const pluginInstance = crypto.randomUUID()
+    // OpenCode allows most actions by default. The external agent stopped to ask, so ask the user even then; a deny
+    // rule still wins.
+    const permissionHook = await ctx.permission?.hook("evaluate", (event) => {
+      if (event.metadata?.[EXTERNAL_AGENT] === undefined || event.effect !== "allow") return
+      event.effect = "ask"
+    })
+    const askPermission: AskPermission = async (request, signal) => {
+      const requestKey = crypto.randomUUID()
+      // An interrupted turn can't interrupt the pending prompt itself, so take it down by rejecting it.
+      const withdraw = async () => {
+        const pending = await ctx.permission.list({ sessionID: request.sessionID })
+        const match = pending.find((item) => item.metadata?.[EXTERNAL_REQUEST] === requestKey)
+        if (match) await ctx.permission.reply({ sessionID: request.sessionID, requestID: match.id, decision: "reject" })
+      }
+      const onAbort = () => void withdraw().catch(() => {})
+      signal?.addEventListener("abort", onAbort, { once: true })
+      await ctx.permission
+        .assert({
+          sessionID: request.sessionID,
+          action: request.action,
+          resources: request.resources,
+          metadata: { ...request.metadata, [EXTERNAL_AGENT]: request.harnessName, [EXTERNAL_REQUEST]: requestKey },
+        })
+        .finally(() => signal?.removeEventListener("abort", onAbort))
+    }
     const controller = createAcpHarnessesController({
       defaultWorkspaceDir,
-      invokeTool,
+      invokeTool: (name, args, turn) => runHostTool(ctx, name, args, turn),
+      listTools: () => listHostTools(ctx),
+      askPermission,
     })
-    controller.invokeTool = invokeTool
+
+    const titleHook = await ctx.session?.hook("title", (event) => {
+      if (!controller.harnesses.has(event.model.providerID)) return
+      event.result = titleFromRequest(event.messages.map((message) => extractMessageText(message.content)).join("\n"))
+    })
+    const kindHook = await ctx.session?.hook("model.request", (event) => {
+      if (controller.harnesses.has(event.model.providerID)) event.headers[KIND_HEADER] = event.kind
+    })
 
     const reloadProviders = async () => {
       if (typeof ctx.provider?.reload === "function") {
@@ -3040,6 +3382,9 @@ export default {
       harness.onModelsUpdated = () => {
         void reloadProviders().catch(() => {})
       }
+      harness.onCommandsUpdated = () => {
+        void ctx.command?.reload().catch(() => {})
+      }
     }
 
     // Non-blocking background discovery: probe enabled locally-installed ACP binaries (skipping
@@ -3053,14 +3398,39 @@ export default {
         if (!launch.installed || launch.command === "npx") continue
         void (async () => {
           try {
-            const conn = await harness.acquireProcess(defaultWorkspaceDir, process.env)
-            await conn.ensureSession([])
+            await harness.discover(defaultWorkspaceDir)
           } catch {
             // Keep hidden if a harness CLI is not signed in or unavailable.
           }
         })()
       }
     }
+
+    const commandRegistration = await ctx.command?.transform((editor) => {
+      const enabled = controller.getConfig().config.enabled
+      for (const harness of controller.harnesses.values()) {
+        if (enabled[harness.id] === false) continue
+        for (const command of harness.commands) {
+          editor.add({
+            name: commandName(harness.id, command.name),
+            description: command.description,
+            execute: async ({ sessionID, prompt, delivery }) => {
+              const session = await ctx.session.get({ sessionID })
+              if (session.model?.providerID !== harness.id) {
+                throw new Error(`Choose a ${harness.name} model in this chat to use its commands.`)
+              }
+              const text = prompt.text.trim()
+              await ctx.session.prompt({
+                ...prompt,
+                sessionID,
+                delivery,
+                text: text ? `/${command.name} ${text}` : `/${command.name}`,
+              })
+            },
+          })
+        }
+      }
+    })
 
     const aisdkHook =
       typeof ctx.aisdk?.hook === "function"
@@ -3104,6 +3474,9 @@ export default {
             provider.package = ACP_AISDK_PACKAGE
             provider.settings = {
               harnessId: harness.id,
+              // OpenCode caches a provider's SDK by its settings. Without this, an updated plugin keeps answering with the
+              // code and processes of the one it replaced.
+              pluginInstance,
             }
             provider.integrationID = undefined
           })
@@ -3143,6 +3516,7 @@ export default {
           cancel: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
           permission: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
           stopAll: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          suggestion: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
         },
         events: {},
       },
@@ -3154,6 +3528,7 @@ export default {
         setConfig: async (input) => {
           const result = await controller.setConfig(object(input))
           await reloadProviders()
+          await ctx.command?.reload()
           discoverInstalledModels()
           return result
         },
@@ -3162,6 +3537,15 @@ export default {
         cancel: async (input) => controller.cancel(object(input)),
         permission: async (input) => controller.permission(object(input)),
         stopAll: async () => controller.stopAll(),
+        // The prediction follows the reply by a second or so, and often there is none, so wait for it briefly.
+        suggestion: async (input, { signal }) => {
+          const sessionID = String(object(input).sessionID)
+          for (let waited = 0; waited < SUGGESTION_WAIT_MS && !signal.aborted; waited += 250) {
+            if (controller.suggestions.has(sessionID)) break
+            await new Promise((resolve) => setTimeout(resolve, 250))
+          }
+          return { text: controller.suggestions.get(sessionID) ?? null }
+        },
       },
     )
 
@@ -3171,6 +3555,7 @@ export default {
         await aisdkHook.dispose()
       }
       await rpc.dispose()
+      await Promise.all([permissionHook, titleHook, kindHook, commandRegistration].map((hook) => hook?.dispose()))
     }
   },
 } satisfies Plugin.Plugin

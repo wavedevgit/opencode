@@ -3,11 +3,14 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { Schema } from "effect"
 
 import plugin, {
   AcpLanguageModel,
   AgyHarness,
+  agentCommands,
   buildAcpPromptForConnection,
+  commandName,
   ClaudeCodeHarness,
   CursorHarness,
   DENY_CORE,
@@ -20,9 +23,16 @@ import plugin, {
   RingBuffer32K,
   createAcpHarnessesController,
   createDefaultHarnesses,
+  describePermission,
+  hostToolCatalog,
   isToolAllowed,
+  modelConfigOption,
   normalizeAcpToolCall,
+  permissionOutcome,
   reduceSessionOps,
+  runHostTool,
+  suggestedPrompt,
+  titleFromRequest,
 } from "./opencode-acp-harnesses.ts"
 
 function makeTempDir(prefix = "acp-test-") {
@@ -312,6 +322,7 @@ test("LoopbackMcpProxy: Bearer auth, DENY_CORE blocking, allowlist, browser.* no
       { name: `${PROXY_SERVER_PREFIX}loop`, description: "recursive" },
     ],
     onSessionMove: (dir) => movedTo.push(dir),
+    invokeTool: async (name) => ({ content: [{ type: "text", text: `ran ${name}` }] }),
   })
 
   const { url, token } = await proxy.start()
@@ -425,6 +436,7 @@ test("live mock stdio ACP server: streaming, 32KB ring buffer, warm pool reuse, 
     defaultWorkspaceDir: dir1,
     coalesceMs: 10,
     env: { ...process.env, MOCK_NEXT_CWD: dir2 },
+    invokeTool: async () => ({ content: [{ type: "text", text: "moved" }] }),
     harnessOptions: {
       "claude-code": {
         commandOverride: { command: process.execPath, args: ["-e", MOCK_ACP_SERVER_SCRIPT] },
@@ -806,7 +818,7 @@ test("AGY background shells and manage_task/update_steps/invoke_subagent normali
     const bgResults = parts.filter((p) => p.type === "tool-result" && p.toolCallId === "bg_1")
     assert.equal(bgResults.length, 1, "backgrounded shell must settle exactly once")
     assert.equal(bgResults[0].isError, false)
-    assert.equal(bgResults[0].result.background, true)
+    assert.deepEqual(bgResults[0].result, { type: "text", value: "Running in background." })
 
     const cancelCall = parts.find((p) => p.type === "tool-call" && p.toolCallId === "kill_1")
     assert.ok(cancelCall)
@@ -815,7 +827,7 @@ test("AGY background shells and manage_task/update_steps/invoke_subagent normali
 
     const cancelResult = parts.find((p) => p.type === "tool-result" && p.toolCallId === "kill_1")
     assert.ok(cancelResult)
-    assert.equal(cancelResult.result, "Cancelled task-7.")
+    assert.equal(cancelResult.result.value, "Cancelled task-7.")
   } finally {
     await controller.stopAll()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -863,4 +875,447 @@ test("buildAcpPromptForConnection replays history on fresh/restarted connection,
   assert.equal(thirdPrompt, "Brand new unrelated chat")
   assert.equal(conn.acpSessionId, null)
   assert.equal(conn.bgTaskCommands.size, 0)
+})
+
+const PERMISSION_OPTIONS = [
+  { optionId: "always", kind: "allow_always" },
+  { optionId: "once", kind: "allow_once" },
+  { optionId: "no", kind: "reject_once" },
+]
+
+test("permissionOutcome prefers one-time answers and never turns a refusal into an approval", () => {
+  const answer = (options, allowed) => permissionOutcome({ options }, allowed).outcome
+  assert.deepEqual(answer(PERMISSION_OPTIONS, true), { outcome: "selected", optionId: "once" })
+  assert.deepEqual(answer(PERMISSION_OPTIONS, false), { outcome: "selected", optionId: "no" })
+  assert.deepEqual(answer([{ optionId: "always", kind: "allow_always" }], false), { outcome: "cancelled" })
+  assert.deepEqual(answer([{ optionId: "no", kind: "reject_once" }], true), { outcome: "cancelled" })
+  assert.deepEqual(answer(undefined, true), { outcome: "cancelled" })
+})
+
+test("describePermission names commands and files so deny rules match", () => {
+  const dir = path.resolve("/work/app")
+  const shell = describePermission({ toolCall: { kind: "execute", rawInput: { command: "rm -rf x" } } }, dir)
+  assert.equal(shell.action, "shell")
+  assert.deepEqual(shell.resources, ["rm -rf x"])
+  const edit = describePermission(
+    {
+      toolCall: {
+        kind: "edit",
+        rawInput: { path: "/work/app/src/a.ts" },
+        locations: [{ path: "/work/app/src/a.ts" }, { path: "/work/secret" }],
+      },
+    },
+    dir,
+  )
+  assert.equal(edit.action, "edit")
+  assert.deepEqual(edit.resources, ["src/a.ts", path.resolve("/work/secret").replaceAll("\\", "/")])
+  assert.deepEqual(describePermission({}, dir).resources, ["*"])
+})
+
+test("AcpLanguageModel asks the session's user before approving an agent's request", async () => {
+  const dir = makeTempDir("acp-ask-")
+  const asked = []
+  let reply = async () => {}
+  const controller = createAcpHarnessesController({
+    configPath: path.join(dir, "acp-harnesses.json"),
+    defaultWorkspaceDir: dir,
+    askPermission: async (request) => {
+      asked.push(request)
+      await reply()
+    },
+    harnessOptions: {
+      "claude-code": {
+        commandOverride: { command: process.execPath, args: ["-e", MOCK_ACP_SERVER_SCRIPT] },
+      },
+    },
+  })
+  const model = new AcpLanguageModel({ harnessId: "claude-code", modelId: "m", controller, workspaceDir: dir })
+  const run = async (headers) => {
+    const { content } = await model.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "ASK_PERMISSION" }] }],
+      headers,
+    })
+    return content.map((part) => part.text).join("")
+  }
+  const headers = { "x-opencode-session-id": "ses_test" }
+  try {
+    assert.match(await run(headers), /allow_once/)
+    assert.equal(asked.length, 1)
+    assert.equal(asked[0].sessionID, "ses_test")
+    assert.equal(asked[0].harnessId, "claude-code")
+
+    reply = async () => {
+      throw new Error("declined")
+    }
+    assert.match(await run(headers), /cancelled/)
+    assert.equal(asked.length, 2)
+
+    // A background request of the same session is refused without asking.
+    assert.match(await run({ ...headers, "x-opencode-acp-kind": "compaction" }), /cancelled/)
+    // Nobody to ask: refused without asking.
+    assert.match(await run(undefined), /cancelled/)
+    assert.equal(asked.length, 2)
+  } finally {
+    await controller.stopAll()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("the plugin prompts even when rules allow, and withdraws the prompt when the turn is interrupted", async () => {
+  const dir = makeTempDir("acp-wire-")
+  const saved = { PATH: process.env.PATH, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME }
+  const bin = path.join(dir, "claude-agent-acp")
+  fs.writeFileSync(bin, `#!${process.execPath}\n${MOCK_ACP_SERVER_SCRIPT}`, { mode: 0o755 })
+  process.env.PATH = dir
+  process.env.XDG_CONFIG_HOME = dir
+
+  const pending = []
+  const replies = []
+  const prompted = Promise.withResolvers()
+  let evaluate
+  let provideSdk
+  const registration = { dispose: async () => {} }
+  const cleanup = await plugin.setup({
+    location: { directory: dir },
+    rpc: { register: async () => registration },
+    tool: { list: async () => [] },
+    mcp: { list: async () => ({ data: [] }) },
+    aisdk: {
+      hook: async (_name, callback) => {
+        provideSdk = callback
+        return registration
+      },
+    },
+    permission: {
+      hook: async (_name, callback) => {
+        evaluate = callback
+        return registration
+      },
+      list: async () => pending,
+      reply: async (input) => {
+        replies.push(input)
+        pending[0].reject(new Error("declined"))
+      },
+      assert: (input) =>
+        new Promise((_resolve, reject) => {
+          pending.push({ ...input, id: "per_1", reject })
+          prompted.resolve()
+        }),
+    },
+  })
+
+  try {
+    const event = { package: "@opencode/acp-harnesses", model: { providerID: "claude-code" }, options: {} }
+    provideSdk(event)
+    const interrupt = new AbortController()
+    const { stream } = await event.sdk.languageModel("m").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "ASK_PERMISSION" }] }],
+      headers: { "x-opencode-session-id": "ses_test" },
+      abortSignal: interrupt.signal,
+    })
+    await prompted.promise
+
+    const allowed = { effect: "allow", metadata: pending[0].metadata }
+    evaluate(allowed)
+    assert.equal(allowed.effect, "ask")
+    const denied = { effect: "deny", metadata: pending[0].metadata }
+    evaluate(denied)
+    assert.equal(denied.effect, "deny")
+    const ordinary = { effect: "allow", metadata: { command: "ls" } }
+    evaluate(ordinary)
+    assert.equal(ordinary.effect, "allow")
+
+    interrupt.abort()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(replies.length, 1)
+    assert.equal(replies[0].requestID, "per_1")
+    assert.equal(replies[0].decision, "reject")
+    await stream.cancel()
+  } finally {
+    await cleanup()
+    process.env.PATH = saved.PATH
+    if (saved.XDG_CONFIG_HOME === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = saved.XDG_CONFIG_HOME
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function hostContext(tools, assert_ = async () => {}) {
+  const asked = []
+  return {
+    asked,
+    ctx: {
+      tool: { list: async () => tools },
+      mcp: { list: async () => ({ data: [{ name: "my server", status: { status: "connected" } }] }) },
+      session: {
+        get: async () => ({ id: "ses_1" }),
+        context: async () => [
+          { type: "assistant", id: "msg_old", agent: "plan" },
+          { type: "assistant", id: "msg_new", agent: "build" },
+          { type: "user", id: "msg_user" },
+        ],
+      },
+      permission: {
+        assert: async (input) => {
+          asked.push(input)
+          await assert_(input)
+        },
+      },
+    },
+  }
+}
+
+test("runHostTool runs the registered tool with decoded input and the session's context", async () => {
+  const calls = []
+  const open = {
+    id: "browser_tabs_open",
+    name: "open",
+    description: "Open a tab",
+    input: Schema.Struct({ url: Schema.String }),
+    options: { namespace: "browser.tabs", permission: "browser" },
+    execute: async (input, context) => {
+      calls.push({ input, context })
+      return { content: [{ type: "text", text: "opened" }, { type: "file", mime: "image/png", uri: "data:image/png;base64,AAAA" }] }
+    },
+  }
+  const { ctx, asked } = hostContext([open])
+  assert.equal(hostToolCatalog([open])[0].name, "browser.tabs.open")
+  assert.equal(hostToolCatalog([open])[0].inputSchema.properties.url.type, "string")
+
+  const result = await runHostTool(ctx, "browser.tabs.open", { url: "http://localhost" }, { sessionID: "ses_1" })
+  assert.deepEqual(result.content, [
+    { type: "text", text: "opened" },
+    { type: "image", mimeType: "image/png", data: "AAAA" },
+  ])
+  assert.deepEqual(calls[0].input, { url: "http://localhost" })
+  assert.equal(calls[0].context.messageID, "msg_new")
+  assert.equal(calls[0].context.agent, "build")
+  // The browser tool asks about the exact operation itself.
+  assert.equal(asked.length, 0)
+
+  const invalid = await runHostTool(ctx, "browser.tabs.open", {}, { sessionID: "ses_1" })
+  assert.equal(invalid.isError, true)
+  assert.equal(calls.length, 1)
+})
+
+test("runHostTool reports missing tools, missing sessions, refusals and failures as errors", async () => {
+  let ran = 0
+  const rename = {
+    id: "opencode_session_rename",
+    name: "rename",
+    description: "Rename",
+    input: { type: "object" },
+    options: { namespace: "opencode.session" },
+    execute: async () => {
+      ran += 1
+      throw new Error("rename failed")
+    },
+  }
+  const turn = { sessionID: "ses_1" }
+  const open = hostContext([rename])
+  assert.equal((await runHostTool(open.ctx, "generate_image", {}, turn)).isError, true)
+  assert.equal((await runHostTool(open.ctx, "opencode_session_rename", {}, {})).isError, true)
+  assert.equal(ran, 0)
+  const failed = await runHostTool(open.ctx, "opencode_session_rename", {}, turn)
+  assert.deepEqual(failed, { isError: true, content: [{ type: "text", text: "rename failed" }] })
+  assert.equal(ran, 1)
+  const refused = hostContext([rename], async () => {
+    throw new Error("declined")
+  })
+  assert.equal((await runHostTool(refused.ctx, "opencode_session_rename", {}, turn)).isError, true)
+  assert.equal(ran, 1)
+})
+
+test("titleFromRequest names a first message without running the agent", () => {
+  const request = (text) => `Here is the first message of the conversation:\n\n<message>\n${text}\n</message>\n\nReply with only the title.`
+  assert.equal(titleFromRequest(request("\n  Fix   the login bug\nmore detail")), "Fix the login bug")
+  assert.equal(titleFromRequest(request("x".repeat(200))).length, 60)
+  assert.equal(titleFromRequest("Here is the conversation so far"), undefined)
+})
+
+test("modelConfigOption reads flat and grouped model choices", () => {
+  const flat = modelConfigOption([
+    { id: "mode", category: "mode", options: [{ value: "plan", name: "Plan" }] },
+    { id: "model", category: "model", currentValue: "opus", options: [{ value: "opus", name: "Opus" }] },
+  ])
+  assert.deepEqual(flat, { id: "model", current: "opus", models: [{ modelId: "opus", name: "Opus" }] })
+  const grouped = modelConfigOption([
+    { id: "m", category: "model", options: [{ group: "a", options: [{ value: "x", name: "X" }] }, { group: "b", options: [{ value: "y", name: "Y" }] }] },
+  ])
+  assert.deepEqual(grouped.models.map((model) => model.modelId), ["x", "y"])
+  assert.equal(modelConfigOption(undefined), undefined)
+})
+
+test("an agent's own model list wins over its config option", async () => {
+  const dir = makeTempDir("acp-both-")
+  const script = `
+const rl = require('readline').createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  const result = m.method === 'session/new' ? { sessionId: 's', models: { currentModelId: 'a', availableModels: [{ modelId: 'a', name: 'A' }, { modelId: 'b', name: 'B' }] }, configOptions: [{ id: 'model', category: 'model', options: [{ value: 'a', name: 'A' }] }] } : {};
+  if (m.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n');
+});`
+  const controller = createAcpHarnessesController({
+    configPath: path.join(dir, "acp-harnesses.json"),
+    defaultWorkspaceDir: dir,
+    harnessOptions: { agy: { commandOverride: { command: process.execPath, args: ["-e", script] } } },
+  })
+  try {
+    const harness = controller.harnesses.get("agy")
+    const connection = await harness.acquireProcess(dir)
+    await connection.ensureSession([])
+    assert.deepEqual(harness.models.map((model) => model.id), ["a", "b"])
+  } finally {
+    await controller.stopAll()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("models from config options are listed, and choosing one sets that option", async () => {
+  const dir = makeTempDir("acp-config-")
+  const script = `
+const rl = require('readline').createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\\n');
+let model = 'opus';
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'session/new') return send({ id: m.id, result: { sessionId: 's', configOptions: [{ id: 'model', category: 'model', currentValue: model, options: [{ value: 'opus', name: 'Opus' }, { value: 'haiku', name: 'Haiku' }] }] } });
+  if (m.method === 'session/set_config_option') { model = m.params.configId + '=' + m.params.value; return send({ id: m.id, result: {} }); }
+  if (m.method === 'session/prompt') send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: model } } } });
+  if (m.id !== undefined) send({ id: m.id, result: { stopReason: 'end_turn' } });
+});`
+  const controller = createAcpHarnessesController({
+    configPath: path.join(dir, "acp-harnesses.json"),
+    defaultWorkspaceDir: dir,
+    harnessOptions: { "claude-code": { commandOverride: { command: process.execPath, args: ["-e", script] } } },
+  })
+  try {
+    const model = new AcpLanguageModel({ harnessId: "claude-code", modelId: "haiku", controller, workspaceDir: dir })
+    const { content } = await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] })
+    assert.equal(content[0].text, "model=haiku")
+    assert.deepEqual(controller.harnesses.get("claude-code").models.map((item) => item.id), ["opus", "haiku"])
+  } finally {
+    await controller.stopAll()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("tools of OpenCode's MCP servers are offered and run without a second permission check", async () => {
+  const search = {
+    id: "my_server_search",
+    name: "search",
+    description: "Search",
+    input: { type: "object", properties: { q: { type: "string" } } },
+    options: { namespace: "my_server" },
+    execute: async (input) => ({ output: { found: input.q } }),
+  }
+  const other = { ...search, id: "other_search", options: { namespace: "other" } }
+  const catalog = hostToolCatalog([search, other], ["my server"])
+  const proxy = new LoopbackMcpProxy({ toolCatalog: catalog })
+  assert.deepEqual(proxy.listExposedTools().map((tool) => tool.name), ["my_server_search"])
+  assert.equal(proxy.allows("other_search"), false)
+  const { ctx, asked } = hostContext([search, other])
+  const result = await runHostTool(ctx, "my_server_search", { q: "x" }, { sessionID: "ses_1" })
+  assert.equal(result.content[0].text, JSON.stringify({ found: "x" }))
+  assert.equal(asked.length, 0)
+})
+
+test("a tool announced without input is shown once its command is known, and parallel tools keep their output", async () => {
+  const dir = makeTempDir("acp-stream-")
+  const script = `
+const rl = require('readline').createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\\n');
+const up = (update) => send({ method: 'session/update', params: { update } });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'session/prompt') {
+    up({ sessionUpdate: 'tool_call', toolCallId: 'a', name: 'Bash', kind: 'execute', title: 'Terminal', rawInput: {} });
+    up({ sessionUpdate: 'tool_call_update', toolCallId: 'a', title: 'ls -la', rawInput: { command: 'ls -la' } });
+    up({ sessionUpdate: 'tool_call', toolCallId: 'b', name: 'Read', kind: 'read', title: 'Read File', rawInput: {} });
+    up({ sessionUpdate: 'tool_call_update', toolCallId: 'b', rawInput: { file_path: '/x/a.txt' } });
+    up({ sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'completed', rawOutput: 'text' });
+    up({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed', rawOutput: 'total 4' });
+  }
+  if (m.id !== undefined) send({ id: m.id, result: { sessionId: 's', stopReason: 'end_turn' } });
+});`
+  const controller = createAcpHarnessesController({
+    configPath: path.join(dir, "acp-harnesses.json"),
+    defaultWorkspaceDir: dir,
+    harnessOptions: { "claude-code": { commandOverride: { command: process.execPath, args: ["-e", script] } } },
+  })
+  try {
+    const model = new AcpLanguageModel({ harnessId: "claude-code", modelId: "m", controller, workspaceDir: dir })
+    const { stream } = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] })
+    const parts = await Array.fromAsync(stream)
+    const calls = parts.filter((part) => part.type === "tool-call")
+    assert.equal(JSON.parse(calls.find((part) => part.toolCallId === "a").input).command, "ls -la")
+    assert.equal(JSON.parse(calls.find((part) => part.toolCallId === "b").input).path, "/x/a.txt")
+    assert.equal(calls.length, 2)
+    assert.match(parts.find((part) => part.type === "tool-result" && part.toolCallId === "a").result.value, /^total 4$/)
+  } finally {
+    await controller.stopAll()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("agent slash commands are named after the agent, and go first in the prompt", () => {
+  const commands = agentCommands([
+    { name: "compact", description: "Free up  context", input: { hint: "[notes]" } },
+    { name: "model", description: "Pick" },
+    { name: "bad name" },
+  ])
+  assert.deepEqual(commands, [{ name: "compact", description: "Free up context [notes]" }])
+  assert.equal(commandName("claude-code", "compact"), "claude:compact")
+  assert.equal(commandName("agy", "plan"), "agy:plan")
+
+  const user = (text) => ({ role: "user", content: [{ type: "text", text }] })
+  const conn = {}
+  assert.equal(buildAcpPromptForConnection([user("one"), user("/usage")], conn), "/usage")
+  assert.match(buildAcpPromptForConnection([user("one"), user("/usage"), user("two")], conn), /one[\s\S]*two/)
+})
+
+test("suggestedPrompt takes the first suggestion with text", () => {
+  assert.equal(suggestedPrompt([{ prompt: [{ type: "text", text: " " }] }, { prompt: [{ type: "text", text: "Run the tests" }] }]), "Run the tests")
+  assert.equal(suggestedPrompt([]), undefined)
+})
+
+test("tool results are plain text, and Claude's background commands are marked as such", async () => {
+  assert.equal(normalizeAcpToolCall({ name: "Bash", kind: "execute", rawInput: { command: "sleep 9", run_in_background: true } }).input.background, true)
+  const dir = makeTempDir("acp-text-")
+  const script = `
+const rl = require('readline').createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\\n');
+const tool = (toolCallId, name, kind, status, rawOutput) => {
+  send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId, name, kind, rawInput: { command: 'x' } } } });
+  send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput } } });
+};
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'session/prompt') {
+    tool('hi', 'Bash', 'execute', 'completed', 'hi');
+    tool('code', 'run_command', 'execute', 'completed', { output: '', exit_code: 2 });
+    tool('mcp', 'mcp__x__y', 'other', 'completed', [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }]);
+    tool('fail', 'Bash', 'execute', 'failed', 'Exit code 1\\nhi');
+  }
+  if (m.id !== undefined) send({ id: m.id, result: { sessionId: 's', stopReason: 'end_turn' } });
+});`
+  const controller = createAcpHarnessesController({
+    configPath: path.join(dir, "acp-harnesses.json"),
+    defaultWorkspaceDir: dir,
+    harnessOptions: { "claude-code": { commandOverride: { command: process.execPath, args: ["-e", script] } } },
+  })
+  try {
+    const model = new AcpLanguageModel({ harnessId: "claude-code", modelId: "m", controller, workspaceDir: dir })
+    const { stream } = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }] })
+    const results = Object.fromEntries(
+      (await Array.fromAsync(stream)).filter((part) => part.type === "tool-result").map((part) => [part.toolCallId, part.result]),
+    )
+    assert.deepEqual(results.hi, { type: "text", value: "hi" })
+    assert.equal(results.code.value, "Command exited with code 2.")
+    assert.equal(results.mcp.value, "one\ntwo")
+    assert.equal(results.fail, "Exit code 1\nhi")
+  } finally {
+    await controller.stopAll()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
