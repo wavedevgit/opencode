@@ -28,6 +28,11 @@ import plugin, {
   isToolAllowed,
   modelConfigOption,
   normalizeAcpToolCall,
+  parseClaudeUsage,
+  parseJunieUsage,
+  parseKiroUsage,
+  parseReset,
+  parseUsageText,
   permissionOutcome,
   reduceSessionOps,
   runHostTool,
@@ -1318,4 +1323,97 @@ rl.on('line', (line) => {
     await controller.stopAll()
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+const USAGE_NOW = Date.parse("2026-12-24T09:00:00Z")
+
+test("Claude Code usage: its limits only, with reset times in the time zone it names", () => {
+  const result = [
+    "You are currently using your subscription to power your Claude Code usage",
+    "",
+    "Current session: 9% used · 7m of 5h · resets 3pm (Africa/Casablanca)",
+    "Current week (all models): 100% used · day 2 of 7 · resets Jan 2, 9:30pm (America/New_York)",
+    "",
+    "What's contributing to your usage?",
+    "  25%  Run fewer sessions at once · up to 4 at once",
+  ].join("\n")
+  const report = parseClaudeUsage(JSON.stringify({ result, is_error: false }), USAGE_NOW)
+  assert.deepEqual(report.windows, [
+    { label: "Current session", percent: 9, limited: false, resetsAtMs: Date.parse("2026-12-24T14:00:00Z") },
+    { label: "Current week (all models)", percent: 100, limited: true, resetsAtMs: Date.parse("2027-01-03T02:30:00Z") },
+  ])
+  assert.throws(() => parseClaudeUsage(JSON.stringify({ result: "Total cost: $0.00" }), USAGE_NOW), /subscription login/)
+})
+
+test("usage text: tables and headed lists, used or left, and never a guess", () => {
+  const reset = "2026-12-29T18:00:00Z"
+  const table = `Context window: 12% used\n| Model group | Limit | Remaining | Resets |\n|---|---|---|---|\n| Gemini Models | Weekly Limit | 86% | ${reset} |`
+  assert.deepEqual(parseUsageText(table, USAGE_NOW), [
+    { label: "Gemini Models · Weekly Limit", percent: 14, limited: false, resetsAtMs: Date.parse(reset) },
+  ])
+  const list = "**Claude and GPT models**\n- Five Hour Limit: 0% remaining (resets in 1h 30m)\n- Weekly Limit: 40%"
+  assert.deepEqual(parseUsageText(list, USAGE_NOW), [
+    { label: "Claude and GPT models · Five Hour Limit", percent: 100, limited: true, resetsAtMs: USAGE_NOW + 90 * 60_000 },
+  ])
+  assert.equal(parseReset("no reset here", USAGE_NOW), null)
+  const antigravity =
+    "### Session\n- Context: 0 / 1048576 tokens (0%)\n- Total tokens: 0\n\n### Quota\n- **Gemini Models**\n  - Weekly Limit Remaining: 0% (resets 2026-12-24 14:13 +00)\n  - Five Hour Limit Remaining: disabled\n- **Claude and GPT models**\n  - Five Hour Limit Remaining: 100%"
+  assert.deepEqual(parseUsageText(antigravity, USAGE_NOW), [
+    { label: "Gemini Models · Weekly Limit", percent: 100, limited: true, resetsAtMs: Date.parse("2026-12-24T14:13:00Z") },
+    { label: "Claude and GPT models · Five Hour Limit", percent: 0, limited: false, resetsAtMs: null },
+  ])
+})
+
+test("Kiro and Junie usage", () => {
+  const kiro = parseKiroUsage("\u001b[1mEstimated Usage | resets on 01/01 | KIRO PRO+\u001b[0m\nCredits (12.50 of 50 covered in plan)\n████ 25%\n", USAGE_NOW)
+  assert.equal(kiro.plan, "KIRO PRO+")
+  assert.deepEqual(kiro.credits, { used: 12.5, limit: 50, remaining: 37.5, unit: "credits" })
+  assert.equal(kiro.windows[0].percent, 25)
+  assert.equal(new Date(kiro.windows[0].resetsAtMs).getFullYear(), 2027)
+  assert.equal(parseJunieUsage("## Stats\n**Remaining balance:** 1,234.5 credits", USAGE_NOW).credits.remaining, 1234.5)
+  assert.throws(() => parseJunieUsage("Tokens: 12", USAGE_NOW), /JetBrains AI login/)
+})
+
+test("agents are asked for usage only on refresh, and only through a command they announce", async () => {
+  const dir = makeTempDir()
+  const log = path.join(dir, "log")
+  const agent = (announce) => `
+    const fs = require("fs")
+    fs.appendFileSync(${JSON.stringify(log)}, "start\\n")
+    const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n")
+    require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line)
+      if (msg.method === "session/new") {
+        send({ id: msg.id, result: { sessionId: "s" } })
+        send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: ${JSON.stringify(announce)} }] } } })
+        return
+      }
+      if (msg.method === "session/prompt") {
+        fs.appendFileSync(${JSON.stringify(log)}, msg.params.prompt[0].text + "\\n")
+        send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Weekly limit: 70% left" } } } })
+      }
+      send({ id: msg.id, result: {} })
+    })`
+  const controller = (announce) =>
+    createAcpHarnessesController({
+      configPath: path.join(dir, "config.json"),
+      defaultWorkspaceDir: dir,
+      usageCache: new Map(),
+      harnesses: [new AgyHarness({ commandOverride: { command: process.execPath, args: ["-e", agent(announce)] } })],
+    })
+  const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : [])
+
+  const good = controller("usage")
+  assert.deepEqual(await good.usage(), { agents: [] })
+  assert.deepEqual(lines(), [])
+  const [reading] = (await good.usage({ refresh: true })).agents
+  assert.equal(reading.status.kind, "ready")
+  assert.equal(reading.windows[0].percent, 30)
+  await good.usage({ refresh: true })
+  assert.deepEqual((await good.usage()).agents, [reading])
+  assert.deepEqual(lines(), ["start", "/usage"])
+
+  const [old] = (await controller("other").usage({ refresh: true })).agents
+  assert.equal(old.status.kind, "unsupported")
+  assert.deepEqual(lines(), ["start", "/usage", "start"])
 })

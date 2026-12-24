@@ -417,8 +417,9 @@ pub async fn fetch_for_server(
     is_local: bool,
     active_dir: Option<&str>,
     include_other_harnesses: bool,
+    refresh_agents: bool,
 ) -> UsageSnapshot {
-    if let Some(mut snap) = super::plugin_rpc::try_fetch_via_plugin(srv, active_dir, include_other_harnesses).await {
+    if let Some(mut snap) = super::plugin_rpc::try_fetch_via_plugin(srv, active_dir, include_other_harnesses, refresh_agents).await {
         if is_local && include_other_harnesses {
             super::tokens::merge_local_harnesses(&mut snap.tokens);
         }

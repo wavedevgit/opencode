@@ -114,7 +114,7 @@ fn ensure_harness_pref_loaded(s: &mut App) -> bool {
 pub fn set_include_other_harnesses(s: &mut App, enabled: bool, server: &ServerKey, tx: &mut Tx) {
     s.kernel.slots.get_mut(&USAGE).include_other_harnesses = HarnessPref::Loaded(enabled);
     harnesses::persist_include_other_harnesses(enabled);
-    refresh(s, server);
+    refresh_shown(s, server);
     tx.instant();
 }
 
@@ -132,7 +132,20 @@ fn resolve_server(s: &App, key: &ServerKey) -> Option<(opencode_kit::client::Ser
     None
 }
 
+/// Fetches usage in the background. External agents keep their last reading: asking them starts their CLIs.
 pub fn refresh(s: &mut App, server_key: &ServerKey) {
+    let loading = s.kernel.slots.get(&USAGE).by_server.get(server_key).is_some_and(|e| e.snapshot.loading);
+    if !loading {
+        fetch(s, server_key, false);
+    }
+}
+
+/// Fetches usage for someone looking at it, which also asks the external agents for their limits.
+pub fn refresh_shown(s: &mut App, server_key: &ServerKey) {
+    fetch(s, server_key, true);
+}
+
+fn fetch(s: &mut App, server_key: &ServerKey, refresh_agents: bool) {
     let include_harnesses = ensure_harness_pref_loaded(s);
     let generation = {
         let slot = s.kernel.slots.get_mut(&USAGE);
@@ -166,6 +179,7 @@ pub fn refresh(s: &mut App, server_key: &ServerKey) {
                 is_local,
                 active_dir.as_deref(),
                 include_harnesses,
+                refresh_agents,
             ));
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                 let slot = s.kernel.slots.get_mut(&USAGE);
@@ -182,7 +196,7 @@ pub fn refresh(s: &mut App, server_key: &ServerKey) {
     #[cfg(target_arch = "wasm32")]
     {
         let fut = async move {
-            let snap = fetch::fetch_for_server(&srv, is_local, active_dir.as_deref(), include_harnesses).await;
+            let snap = fetch::fetch_for_server(&srv, is_local, active_dir.as_deref(), include_harnesses, refresh_agents).await;
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                 let slot = s.kernel.slots.get_mut(&USAGE);
                 if let Some(entry) = slot.by_server.get_mut(&key)
@@ -216,7 +230,7 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     let active = session_server(s);
     s.kernel.slots.get_mut(&USAGE).modal = ModalState::Open { server: active.clone(), tab: UsageTab::Quotas };
     opencode_kernel::AppOverlays::on_overlay_opened(s, OVERLAY_ID, None);
-    refresh(s, &active);
+    refresh_shown(s, &active);
     tx.instant();
 }
 
@@ -235,7 +249,7 @@ fn select_server(s: &mut App, key: ServerKey, tx: &mut Tx) {
         ModalState::Closed => UsageTab::Quotas,
     };
     s.kernel.slots.get_mut(&USAGE).modal = ModalState::Open { server: key.clone(), tab };
-    refresh(s, &key);
+    refresh_shown(s, &key);
     tx.instant();
 }
 
@@ -313,7 +327,7 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .control_size(ControlSize::Regular)
         .disabled(snap.loading)
         .on_press(move |s: &mut App, tx: &mut Tx| {
-            refresh(s, &refresh_srv);
+            refresh_shown(s, &refresh_srv);
             tx.instant();
         })
         .build(k)

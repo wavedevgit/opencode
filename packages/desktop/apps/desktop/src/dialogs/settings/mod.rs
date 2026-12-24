@@ -249,7 +249,7 @@ impl SettingsHost for App {
         crate::dialogs::usage::now_ms()
     }
     fn refresh_usage(&mut self, server: &ServerKey) {
-        crate::dialogs::usage::refresh(self, server);
+        crate::dialogs::usage::refresh_shown(self, server);
     }
     fn usage_include_other_harnesses(&self) -> bool {
         crate::dialogs::usage::include_other_harnesses(self)

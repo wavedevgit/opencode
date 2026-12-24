@@ -521,3 +521,27 @@ describe("opencode-usage plugin", () => {
     assert.equal(snap.accounts.vercel.usage.lifetimeLabel, "$18.75 lifetime")
   })
 })
+
+test("external agents appear as accounts, and only an explicit refresh asks them", async () => {
+  const asked = []
+  const controller = createUsageController({
+    listIntegrations: async () => [],
+    listAgentUsage: async (refresh) => {
+      asked.push(refresh)
+      return {
+        agents: [
+          { id: "claude-code", name: "Claude Code", subscription: "Claude Pro / Max", status: { kind: "ready" }, windows: [{ label: "Current session", percent: 9, limited: false, resetsAtMs: 5 }], credits: null },
+          { id: "cursor", name: "Cursor CLI", subscription: "Cursor Pro", status: { kind: "unsupported", reason: "No limits." }, windows: [], credits: null },
+        ],
+      }
+    },
+  })
+  const { accounts } = await controller.snapshot({ includeTokens: false, refreshAgents: true })
+  assert.equal(accounts["claude-code"].usage.windows[0].percent, 9)
+  assert.deepEqual(accounts.cursor.usage.status, { kind: "unsupported", reason: "No limits." })
+  await controller.snapshot({ includeTokens: false })
+  assert.deepEqual(asked, [true, false])
+
+  const without = createUsageController({ listIntegrations: async () => [], listAgentUsage: async () => { throw new Error("rpc.unavailable") } })
+  assert.deepEqual((await without.snapshot({ includeTokens: false })).accounts, {})
+})

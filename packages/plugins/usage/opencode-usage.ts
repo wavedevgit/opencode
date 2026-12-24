@@ -59,6 +59,8 @@ type UsageOptions = {
   resolveConnection?: (connection: Connection.Info) => Promise<unknown>
   listModels?: () => Promise<unknown>
   listSessions?: () => Promise<unknown>
+  /** Limits of the external coding agents, from the `acp-harnesses` plugin when it is installed. */
+  listAgentUsage?: (refresh: boolean) => Promise<unknown>
   fetch?: Fetch
   now?: () => number
   homeDir?: string
@@ -90,6 +92,11 @@ const CONSOLE_TIMEOUT_MS = 15_000
 const DEFAULT_CONSOLE_SERVER = "https://opencode.ai/console"
 const ANY_OBJECT_SCHEMA = { type: "object", additionalProperties: true } as const
 const MAX_SCAN_DEPTH = 6
+const ACP_HARNESSES_RPC = {
+  id: "acp-harnesses",
+  methods: { usage: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA } },
+  events: {},
+} as const
 const MAX_FILES_PER_HARNESS = 200
 const MAX_SESSION_FILE_BYTES = 16 * 1024 * 1024
 
@@ -1728,6 +1735,54 @@ export function aggregateTokenUsage(models: unknown, sessions: unknown) {
   }
 }
 
+/** An external agent's limits as an account of its own. Its provider is the agent's id, as its sessions' models have it. */
+function agentAccount(value: unknown): [string, { id: string; usage: AccountUsage }] | null {
+  const agent = object(value)
+  if (typeof agent.id !== "string" || typeof agent.name !== "string") return null
+  const status = object(agent.status)
+  const credits = object(agent.credits)
+  const usage: AccountUsage = {
+    provider: agent.id,
+    providerName: agent.name,
+    label: "External agent",
+    active: true,
+    billing: "subscription",
+    planType: typeof agent.plan === "string" ? agent.plan : typeof agent.subscription === "string" ? agent.subscription : "",
+    planPrice: "",
+    status:
+      status.kind === "unsupported"
+        ? { kind: "unsupported", reason: String(status.reason) }
+        : status.kind === "error"
+          ? { kind: "error", message: String(status.message) }
+          : { kind: "ready" },
+    windows: array(agent.windows).map((raw) => {
+      const item = object(raw)
+      return {
+        label: String(item.label),
+        percent: asNumber(item.percent) ?? 0,
+        limited: item.limited === true,
+        unlimited: false,
+        remaining: null,
+        limit: null,
+        resetsAtMs: asNumber(item.resetsAtMs),
+      }
+    }),
+    credits: agent.credits
+      ? {
+          remaining: asNumber(credits.remaining),
+          used: asNumber(credits.used),
+          limit: asNumber(credits.limit),
+          currency: "USD",
+          unit: typeof credits.unit === "string" ? credits.unit : null,
+          unlimited: false,
+        }
+      : null,
+    lifetimeUsd: null,
+    lifetimeLabel: null,
+  }
+  return [agent.id, { id: agent.id, usage }]
+}
+
 function connectionKey(value: unknown) {
   const conn = object(value)
   if (!conn || typeof conn !== "object") return null
@@ -1853,8 +1908,13 @@ export function createUsageController(options: UsageOptions) {
     const includeTokens = input?.includeTokens !== false
     const includeOtherHarnesses = input?.includeOtherHarnesses === true
 
-    const [creds, tokens] = await Promise.all([
+    const [creds, agents, tokens] = await Promise.all([
       collectCredentials(),
+      // Without the agents plugin there is nothing to add.
+      Promise.resolve()
+        .then(() => options.listAgentUsage?.(input?.refreshAgents === true))
+        .then((result) => array(object(result).agents))
+        .catch(() => []),
       includeTokens
         ? (async () => {
             const [models, sessions] = await Promise.all([
@@ -1913,7 +1973,9 @@ export function createUsageController(options: UsageOptions) {
       }),
     )
 
-    const accounts: Record<string, { id: string; usage: AccountUsage }> = {}
+    const accounts: Record<string, { id: string; usage: AccountUsage }> = Object.fromEntries(
+      agents.map(agentAccount).filter((entry) => entry !== null),
+    )
     for (const [key, entry] of entries) {
       accounts[key] = entry
     }
@@ -1941,6 +2003,7 @@ export default {
       resolveConnection: (conn) => ctx.integration.connection.resolve(conn),
       listModels: () => ctx.model.list(),
       listSessions: () => ctx.session.list({}),
+      listAgentUsage: (refresh) => ctx.rpc(ACP_HARNESSES_RPC).usage({ refresh }),
     })
 
     const rpc = await ctx.rpc.register(

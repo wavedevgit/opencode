@@ -91,6 +91,13 @@ type ProcessOptions = {
 type AgentCommand = { name: string; description: string }
 type ModelSpec = { id: string; name: string; context?: number }
 type LaunchSpec = { command: string; args: string[] }
+/** One plan limit an agent reports; `percent` is how much of it is used. */
+export type AgentUsageWindow = { label: string; percent: number; limited: boolean; resetsAtMs: number | null }
+export type AgentCredits = { remaining: number | null; used: number | null; limit: number | null; unit: string }
+export type AgentReport = { windows: AgentUsageWindow[]; credits: AgentCredits | null; plan?: string }
+type AgentUsageStatus = { kind: "ready" } | { kind: "unsupported"; reason: string } | { kind: "error"; message: string }
+export type AgentUsage = AgentReport & { id: string; name: string; subscription: string; status: AgentUsageStatus; fetchedAtMs: number }
+type CommandResult = { code: number | null; stdout: string; stderr: string }
 type HarnessSpec = LaunchSpec & { id: string; name: string; subscription: string; fallbacks?: LaunchSpec[]; models?: ModelSpec[] }
 type HarnessOptions = {
   spawnImpl?: Spawn
@@ -122,6 +129,8 @@ type ControllerOptions = HarnessOptions & {
   askPermission?: AskPermission
   coalesceMs?: number
   onEvent?: (event: SessionEvent) => void
+  now?: () => number
+  usageCache?: Map<string, AgentUsage>
 }
 type RunState = {
   runId: string
@@ -1481,6 +1490,175 @@ export class AcpProcessConnection {
   }
 }
 
+/** An agent has nothing to report, as opposed to a read that failed and may work later. */
+class UsageUnavailable extends Error {}
+
+const USAGE_TIMEOUT_MS = 14_000
+const USAGE_FRESH_MS = 3 * 60 * 1000
+const MAX_COMMAND_OUTPUT = 256 * 1024
+/** The last reading of each agent. Every location runs its own controller, and they share one login. */
+const sharedUsage = new Map<string, AgentUsage>()
+
+/** Runs a CLI command without a terminal or a shell, and stops it at the deadline. */
+function runCommand(spawnImpl: Spawn, command: string, args: string[], env: NodeJS.ProcessEnv): Promise<CommandResult> {
+  return new Promise((resolve, reject) => {
+    const proc = spawnImpl(command, args, { cwd: os.tmpdir(), env, stdio: ["pipe", "pipe", "pipe"] })
+    let stdout = ""
+    let stderr = ""
+    const timer = setTimeout(() => {
+      proc.kill("SIGKILL")
+      reject(new Error("It took too long to answer."))
+    }, USAGE_TIMEOUT_MS)
+    proc.stdout.setEncoding("utf8").on("data", (chunk) => (stdout = (stdout + chunk).slice(-MAX_COMMAND_OUTPUT)))
+    proc.stderr.setEncoding("utf8").on("data", (chunk) => (stderr = (stderr + chunk).slice(-MAX_COMMAND_OUTPUT)))
+    proc.on("error", (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    proc.on("close", (code) => {
+      clearTimeout(timer)
+      resolve({ code, stdout, stderr })
+    })
+    proc.stdin.on("error", () => {})
+    proc.stdin.end()
+  })
+}
+
+function plainText(text: string) {
+  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r/g, "")
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/** The time zone's date and clock at `ms`, written as if they were UTC. */
+function wallClock(ms: number, timeZone: string | undefined) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
+  }).formatToParts(ms)
+  const part = (type: string) => Number(parts.find((item) => item.type === type)?.value)
+  return Date.UTC(part("year"), part("month") - 1, part("day"), part("hour"), part("minute"), part("second"))
+}
+
+function fromWallClock(wall: number, timeZone: string | undefined) {
+  const first = wall - (wallClock(wall, timeZone) - wall)
+  return wall - (wallClock(first, timeZone) - first)
+}
+
+/** When a line says its limit resets: a timestamp, "in 2h 5m", or a clock time with an optional date and time zone. */
+export function parseReset(line: string, now: number): number | null {
+  const stamp = /(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)\s*(?:Z|UTC|([+-]\d{2}):?(\d{2})?)/.exec(line)
+  if (stamp) return Date.parse(`${stamp[1]}T${stamp[2]}${stamp[3] ? `${stamp[3]}:${stamp[4] ?? "00"}` : "Z"}`) || null
+  const wait = /(?:resets?|refreshes)\s+in\s+((?:\d+\s*[a-z]+[\s,]*)+)/i.exec(line)
+  if (wait) {
+    const total = [...wait[1].matchAll(/(\d+)\s*(d|h|m)/gi)].reduce(
+      (sum, [, count, unit]) => sum + Number(count) * (unit.toLowerCase() === "d" ? 86_400_000 : unit.toLowerCase() === "h" ? 3_600_000 : 60_000),
+      0,
+    )
+    return total > 0 ? now + total : null
+  }
+  const clock =
+    /resets?\s+(?:at\s+)?(?:([a-z]{3})[a-z]*\s+(\d{1,2})(?:,\s*(\d{4}))?(?:,|\s+at)?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?/i.exec(line)
+  if (!clock) return null
+  const [, monthName, day, year, hour, minute, half, zone] = clock
+  try {
+    const today = new Date(wallClock(now, zone))
+    const time = ((Number(hour) % 12) + (half.toLowerCase() === "pm" ? 12 : 0)) * 3_600_000 + Number(minute ?? 0) * 60_000
+    if (!monthName) {
+      const at = fromWallClock(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()) + time, zone)
+      return at > now ? at : at + 86_400_000
+    }
+    const month = MONTHS.indexOf(monthName.toLowerCase())
+    if (month < 0) return null
+    const at = (value: number) => fromWallClock(Date.UTC(value, month, Number(day)) + time, zone)
+    if (year) return at(Number(year))
+    // Without a year, a date well in the past is next year's.
+    return at(today.getUTCFullYear()) > now - 7 * 86_400_000 ? at(today.getUTCFullYear()) : at(today.getUTCFullYear() + 1)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The plan limits in an agent's readable usage report: lines or table rows that name a limit and say how much is used
+ * or left. A percentage that says neither is skipped, not guessed.
+ */
+export function parseUsageText(text: string, now: number): AgentUsageWindow[] {
+  const windows: AgentUsageWindow[] = []
+  let group = ""
+  let column = ""
+  for (const raw of plainText(text).split("\n")) {
+    const cells = raw.replace(/[*`#]/g, "").split("|").map((cell) => cell.trim()).filter(Boolean)
+    const line = cells.join(" · ").replace(/^[-•]\s*/, "").trim()
+    if (!/[a-z0-9]/i.test(line)) continue
+    const percent = /(\d+(?:\.\d+)?)\s*%/.exec(line)
+    if (!percent) {
+      if (cells.length > 1) column = /remaining|left/i.test(line) ? "left" : /used/i.test(line) ? "used" : ""
+      else if (/[a-z]/i.test(line) && line.length < 60 && !/[.!?]$/.test(line)) group = line.replace(/:$/, "")
+      continue
+    }
+    if (/context|token/i.test(line) || !/limit|week|hour|session|quota|month|day|\b\d+h\b/i.test(line)) continue
+    const side = /\b(remaining|left|available)\b/i.test(line) ? "left" : /\bused\b/i.test(line) ? "used" : column
+    if (!side) continue
+    const value = Math.min(100, Math.max(0, Number(percent[1])))
+    const used = side === "left" ? Math.round((100 - value) * 100) / 100 : value
+    const name = line.slice(0, percent.index).replace(/\b(remaining|left|used)\b/gi, "").replace(/[\s:·–—(\[█░▓▒-]+$/, "").trim()
+    const label = [cells.length > 1 ? "" : group, name].filter(Boolean).join(" · ") || "Limit"
+    windows.push({ label, percent: used, limited: used >= 100, resetsAtMs: parseReset(line, now) })
+  }
+  return windows
+}
+
+/** `claude -p /usage --output-format json`: a local command, so it uses no tokens. */
+export function parseClaudeUsage(stdout: string, now: number): AgentReport {
+  const report = object(JSON.parse(stdout))
+  const text = typeof report.result === "string" ? report.result : ""
+  if (report.is_error === true) throw new Error(text || "Claude Code could not read its usage.")
+  // Below its limits, Claude Code describes what used them, in percentages of its own.
+  const windows = parseUsageText(text.split(/\n\s*What's contributing/i)[0], now)
+    .map((item) => ({ ...item, label: item.label.replace(/^.* · (?=Current )/, "") }))
+  if (windows.length === 0) throw new UsageUnavailable("Claude Code reports limits only for a Claude subscription login.")
+  return { windows, credits: null }
+}
+
+/** `kiro-cli chat --no-interactive /usage`: monthly credits, and bonus credits when there are some. */
+export function parseKiroUsage(output: string, now: number): AgentReport {
+  const text = plainText(output)
+  const plan = /\bKIRO [A-Z][A-Z+ ]*[A-Z+]/.exec(text)?.[0]
+  const covered = /\(\s*([\d,.]+)\s+of\s+([\d,.]+)\s+covered in plan\s*\)/i.exec(text)
+  const number = (value: string) => Number(value.replaceAll(",", ""))
+  const used = covered ? number(covered[1]) : null
+  const limit = covered ? number(covered[2]) : null
+  const percent = used !== null && limit ? Math.min(100, (used / limit) * 100) : null
+  const reset = /resets on\s+(?:(\d{4})-(\d{2})-(\d{2})|(\d{1,2})\/(\d{1,2}))/i.exec(text)
+  const today = new Date(now)
+  const thisYear = reset?.[4] ? new Date(today.getFullYear(), Number(reset[4]) - 1, Number(reset[5])).getTime() : 0
+  const resetsAtMs = !reset
+    ? null
+    : reset[1]
+      ? new Date(Number(reset[1]), Number(reset[2]) - 1, Number(reset[3])).getTime()
+      : thisYear > now - 86_400_000
+        ? thisYear
+        : new Date(today.getFullYear() + 1, Number(reset[4]) - 1, Number(reset[5])).getTime()
+  const bonus = /([\d,.]+)\s*\/\s*([\d,.]+)\s+credits used(?:,\s*expires in\s+(\d+)\s+days?)?/i.exec(text)
+  const windows: AgentUsageWindow[] = percent === null ? [] : [{ label: "Monthly credits", percent, limited: percent >= 100, resetsAtMs }]
+  if (bonus && number(bonus[2]) > 0) {
+    const bonusPercent = Math.min(100, (number(bonus[1]) / number(bonus[2])) * 100)
+    windows.push({ label: "Bonus credits", percent: bonusPercent, limited: false, resetsAtMs: bonus[3] ? now + Number(bonus[3]) * 86_400_000 : null })
+  }
+  if (windows.length === 0 && !plan) throw new Error("Kiro's usage report could not be read.")
+  if (windows.length === 0) throw new UsageUnavailable("Kiro does not report credits for this plan.")
+  return { windows, credits: used === null || limit === null ? null : { used, limit, remaining: Math.max(0, limit - used), unit: "credits" }, plan }
+}
+
+/** Junie's `/stats`: its JetBrains AI balance, when signed in with one. */
+export function parseJunieUsage(text: string, now: number): AgentReport {
+  const windows = parseUsageText(text, now)
+  const balance = /balance[^\n\d%]*?\$?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*%)/i.exec(plainText(text).replace(/[*`_|]/g, " "))
+  const remaining = balance ? Number(balance[1].replaceAll(",", "")) : null
+  if (windows.length === 0 && remaining === null) throw new UsageUnavailable("Junie reports a balance only for a JetBrains AI login.")
+  return { windows, credits: remaining === null ? null : { remaining, used: null, limit: null, unit: "credits" } }
+}
+
 /** The text of the first usable suggestion in ACP's `prompt_suggestions_update`. */
 export function suggestedPrompt(suggestions: unknown) {
   return array(suggestions)
@@ -1682,6 +1860,45 @@ export class BaseAcpHarness {
       })
       await conn.ensureSession([])
       await commands
+    } finally {
+      await conn.stop()
+    }
+  }
+
+  /** Reads the plan limits the agent itself reports. Agents without such a report say so. */
+  async readUsage(_workspaceDir: string, _env: NodeJS.ProcessEnv, _now: number): Promise<AgentReport> {
+    throw new UsageUnavailable(`${this.name} does not report plan limits.`)
+  }
+
+  /**
+   * The reply to one of the agent's own report commands over ACP, from a process of its own. It is sent only when the
+   * agent announces the command: anything else would go to the model as a prompt and use up the plan.
+   */
+  async readCommand(name: string, workspaceDir: string, env: NodeJS.ProcessEnv): Promise<string> {
+    const conn = this.connect(this.resolveLaunchSpec(env), path.resolve(workspaceDir), env)
+    const deadline = Date.now() + USAGE_TIMEOUT_MS
+    const left = () => Math.max(1, deadline - Date.now())
+    try {
+      const announced = new Promise<boolean>((resolve) => {
+        const apply = conn.onCommandsDiscovered
+        conn.onCommandsDiscovered = (available) => {
+          apply?.(available)
+          if (available.some((item) => String(field(item, "name")).replace(/^\//, "") === name)) return resolve(true)
+          // The list may still grow for a moment after the first announcement.
+          if (available.length > 0) setTimeout(() => resolve(false), 1000).unref()
+        }
+        setTimeout(() => resolve(false), COMMANDS_WAIT_MS).unref()
+      })
+      await conn.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "opencode-acp-harnesses", version: VERSION } }, left())
+      const session = await conn.request("session/new", { cwd: conn.workspaceDir, mcpServers: [] }, left())
+      if (!(await announced)) throw new UsageUnavailable(`This version of ${this.name} does not report usage. Update it and try again.`)
+      let text = ""
+      conn.updateListeners.add((params) => {
+        const update = object(params.update)
+        if (update.sessionUpdate === "agent_message_chunk") text += extractChunkText(update.content)
+      })
+      await conn.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: `/${name}` }] }, left())
+      return text
     } finally {
       await conn.stop()
     }
@@ -1914,6 +2131,15 @@ export class ClaudeCodeHarness extends BaseAcpHarness {
       installed: Boolean(npxBin && claudeBin),
     }
   }
+
+  override async readUsage(_workspaceDir: string, env: NodeJS.ProcessEnv, now: number) {
+    const command = this.resolveBin("claude", env)
+    if (!command) throw new UsageUnavailable("Install the claude command to see its limits.")
+    const args = ["-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"]
+    const result = await runCommand(this.spawnImpl, command, args, env)
+    if (!result.stdout.trim()) throw new Error(result.stderr.trim().split("\n")[0] || "Claude Code could not read its usage.")
+    return parseClaudeUsage(result.stdout, now)
+  }
 }
 
 export class AgyHarness extends BaseAcpHarness {
@@ -1930,6 +2156,17 @@ export class AgyHarness extends BaseAcpHarness {
       },
       options,
     )
+  }
+
+  // Over ACP only: Google does not support apps running `agy -p` or `agy usage` themselves on personal plans.
+  override async readUsage(workspaceDir: string, env: NodeJS.ProcessEnv, now: number): Promise<AgentReport> {
+    const text = await this.readCommand("usage", workspaceDir, env).catch((error: unknown) => {
+      if (error instanceof Error && /authentication required/i.test(error.message)) throw new Error("Not signed in. Run agy in a terminal to sign in.")
+      throw error
+    })
+    const windows = parseUsageText(text, now)
+    if (windows.length === 0) throw new UsageUnavailable("Antigravity reports no quota for this account.")
+    return { windows, credits: null }
   }
 }
 
@@ -1948,6 +2185,10 @@ export class CursorHarness extends BaseAcpHarness {
       options,
     )
   }
+
+  override async readUsage(): Promise<AgentReport> {
+    throw new UsageUnavailable("Cursor's CLI does not report plan limits. See them at cursor.com/settings.")
+  }
 }
 
 export class KiroHarness extends BaseAcpHarness {
@@ -1965,6 +2206,19 @@ export class KiroHarness extends BaseAcpHarness {
       options,
     )
   }
+
+  override async readUsage(_workspaceDir: string, env: NodeJS.ProcessEnv, now: number) {
+    const command = this.resolveLaunchSpec(env).resolvedCommand ?? this.command
+    // Signed out, a chat would open a browser to sign in.
+    const account = await runCommand(this.spawnImpl, command, ["whoami"], env)
+    if (account.code !== 0 || /not logged in/i.test(account.stdout + account.stderr)) throw new Error("Not signed in. Run kiro-cli login.")
+    // Newer versions may send a slash command to the model unless asked for v2; older ones lack the flag.
+    const current = await runCommand(this.spawnImpl, command, ["chat", "--no-interactive", "--v2", "/usage"], env)
+    const result = /unexpected argument '--v2'/.test(current.stderr)
+      ? await runCommand(this.spawnImpl, command, ["chat", "--no-interactive", "/usage"], env)
+      : current
+    return parseKiroUsage(`${result.stdout}\n${result.stderr}`, now)
+  }
 }
 
 export class JunieHarness extends BaseAcpHarness {
@@ -1981,6 +2235,10 @@ export class JunieHarness extends BaseAcpHarness {
       },
       options,
     )
+  }
+
+  override async readUsage(workspaceDir: string, env: NodeJS.ProcessEnv, now: number) {
+    return parseJunieUsage(await this.readCommand("stats", workspaceDir, env), now)
   }
 }
 
@@ -2044,6 +2302,8 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
   const harnessesList = options.harnesses || createDefaultHarnesses(options)
   const harnessMap = new Map(harnessesList.map((h) => [h.id, h]))
 
+  const now = options.now ?? Date.now
+  const usageCache = options.usageCache ?? sharedUsage
   let config = loadConfig()
   const runs = new Map<string, RunState>()
   const pendingPermissions = new Map<string, { requestId: string; runId: string; resolve: (result: unknown) => void }>()
@@ -2322,6 +2582,33 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
     return { ok: true, requestId, outcome }
   }
 
+  /**
+   * The plan limits of the installed, enabled agents. Agents are asked only with `refresh`, for a person looking at
+   * the numbers, and not again within minutes of an answer; without it this returns the last answers.
+   */
+  async function usage(input: Record<string, unknown> = {}) {
+    const agents = harnessesList.filter((h) => config.enabled[h.id] !== false && h.resolveLaunchSpec(env).installed)
+    const readings = await Promise.all(
+      agents.map(async (h) => {
+        const last = usageCache.get(h.id)
+        const at = now()
+        if (input.refresh !== true || (last?.status.kind === "ready" && at - last.fetchedAtMs < USAGE_FRESH_MS)) return last
+        const about = { id: h.id, name: h.name, subscription: h.subscription, fetchedAtMs: at }
+        const reading = await h.readUsage(defaultWorkspaceDir, env, at).then(
+          (report): AgentUsage => ({ ...about, ...report, status: { kind: "ready" } }),
+          (error: unknown): AgentUsage => {
+            const message = error instanceof Error ? error.message : String(error)
+            const status: AgentUsageStatus = error instanceof UsageUnavailable ? { kind: "unsupported", reason: message } : { kind: "error", message }
+            return { ...about, windows: [], credits: null, status }
+          },
+        )
+        usageCache.set(h.id, reading)
+        return reading
+      }),
+    )
+    return { agents: readings.filter((item) => item !== undefined) }
+  }
+
   async function stopAll() {
     for (const [, p] of pendingPermissions) {
       p.resolve({ outcome: { outcome: "cancelled" } })
@@ -2348,6 +2635,7 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
     poll,
     cancel,
     permission,
+    usage,
     stopAll,
     harnesses: harnessMap,
   }
@@ -3517,6 +3805,7 @@ export default {
           permission: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
           stopAll: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
           suggestion: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
+          usage: { input: ANY_OBJECT_SCHEMA, output: ANY_OBJECT_SCHEMA },
         },
         events: {},
       },
@@ -3537,6 +3826,7 @@ export default {
         cancel: async (input) => controller.cancel(object(input)),
         permission: async (input) => controller.permission(object(input)),
         stopAll: async () => controller.stopAll(),
+        usage: async (input) => controller.usage(object(input)),
         // The prediction follows the reply by a second or so, and often there is none, so wait for it briefly.
         suggestion: async (input, { signal }) => {
           const sessionID = String(object(input).sessionID)

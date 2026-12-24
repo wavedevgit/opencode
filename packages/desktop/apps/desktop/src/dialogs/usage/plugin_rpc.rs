@@ -311,10 +311,12 @@ pub async fn try_fetch_via_plugin(
     srv: &Server,
     active_dir: Option<&str>,
     include_other_harnesses: bool,
+    refresh_agents: bool,
 ) -> Option<UsageSnapshot> {
     let mut input = serde_json::Map::new();
     input.insert("includeTokens".to_owned(), Value::Bool(true));
     input.insert("includeOtherHarnesses".to_owned(), Value::Bool(include_other_harnesses));
+    input.insert("refreshAgents".to_owned(), Value::Bool(refresh_agents));
     if let Some(dir) = active_dir.filter(|d| !d.is_empty()) {
         input.insert("directory".to_owned(), Value::String(dir.to_owned()));
     }
