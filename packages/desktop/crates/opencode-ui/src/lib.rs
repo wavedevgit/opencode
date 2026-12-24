@@ -30,6 +30,7 @@ pub mod popup;
 pub mod portal;
 pub mod prompt_history;
 pub mod readability;
+mod agent_marks;
 pub mod provider_mark;
 pub mod roll;
 pub mod scroller;

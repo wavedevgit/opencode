@@ -19,7 +19,7 @@ pub static GOOGLE_AI_PLAN: Icon = Icon {
 /// Claude model looks the same whichever provider serves it. A deliberate difference from Desktop.
 pub fn named(id: &str) -> Option<&'static Icon> {
     let id = if id == "anthropic" { "claude-agent" } else { id };
-    provider_icons::named(id)
+    provider_icons::named(id).or_else(|| crate::agent_marks::named(id))
 }
 
 #[inline]

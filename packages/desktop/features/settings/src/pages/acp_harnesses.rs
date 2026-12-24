@@ -200,7 +200,7 @@ pub fn card_for<H: SettingsHost + 'static>(
                 .py(8.0)
                 .center_y()
                 .gap(10.0)
-                .child(icon(&ic::TERMINAL, 15.0).color(if item.installed { p.icon } else { p.icon_muted }))
+                .child(icon(opencode_ui::provider_mark::named(&item.id).unwrap_or(&ic::TERMINAL), 15.0).color(if item.installed { p.icon } else { p.icon_muted }))
                 .child(info)
                 .child(badge_pill(status_label, status_color, p))
                 .child(toggle),
