@@ -283,16 +283,11 @@ pub fn install_ponytail_one(s: &mut App, key: &ServerKey, tx: &mut Tx) {
     };
     let key = target.key;
     let name = target.name;
-    let active_dir = crate::settings::SettingsHost::active_session_directory(s)
-        .or_else(|| s.projects.first().map(|p| p.directory.as_str().to_owned()).filter(|d| !d.is_empty()));
     let deliver = s.deliverer();
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = std::thread::Builder::new().name("ponytail-remote-install".to_owned()).spawn(move || {
-            let res = opencode_kit::async_task::block_on_fast(install_remote_ponytail_via_shell(
-                &client,
-                active_dir.as_deref(),
-            ));
+            let res = opencode_kit::async_task::block_on_fast(install_remote_ponytail_via_shell(&client));
             let next_status = match &res {
                 Ok(path) => PonytailStatus::Installed(path.clone()),
                 Err(err) => PonytailStatus::Missing { error: Some(err.clone()) },
@@ -315,7 +310,7 @@ pub fn install_ponytail_one(s: &mut App, key: &ServerKey, tx: &mut Tx) {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (client, key, name, active_dir, deliver, generation);
+        let _ = (client, key, name, deliver, generation);
     }
 }
 
@@ -346,8 +341,6 @@ fn install_target(s: &mut App, target: TargetServer) {
     let name = target.name;
     let is_local = target.is_local;
     let client = target.client;
-    let active_dir = crate::settings::SettingsHost::active_session_directory(s)
-        .or_else(|| s.projects.first().map(|p| p.directory.as_str().to_owned()).filter(|d| !d.is_empty()));
     let deliver = s.deliverer();
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -356,7 +349,7 @@ fn install_target(s: &mut App, target: TargetServer) {
             let install_res = if is_local {
                 super::install_to_disk()
             } else if let Some(ref srv) = client {
-                opencode_kit::async_task::block_on_fast(install_remote_via_shell(srv, active_dir.as_deref()))
+                opencode_kit::async_task::block_on_fast(install_remote_via_shell(srv))
             } else {
                 Err("Server is not connected.".to_owned())
             };
@@ -407,7 +400,7 @@ fn install_target(s: &mut App, target: TargetServer) {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (key, name, is_local, client, active_dir, deliver);
+        let _ = (key, name, is_local, client, deliver);
     }
 }
 
@@ -436,13 +429,15 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn run_remote_shell(srv: &Server, dir: Option<&str>, script: String, timeout_ms: u64) -> Result<(), String> {
+/// Runs `script` on `srv`. It names no project folder: the one open here may not exist there, and what this installs is
+/// global.
+async fn run_remote_shell(srv: &Server, script: String, timeout_ms: u64) -> Result<(), String> {
     let body = json!({
         "command": script,
         "timeout": timeout_ms,
     });
     let (status, json_body, text_body) = srv
-        .plugin_request("POST", "/api/shell", Some(body), dir, &[], Some(Duration::from_secs(15)))
+        .plugin_request("POST", "/api/shell", Some(body), None, &[], Some(Duration::from_secs(15)))
         .await
         .map_err(|e| format!("Could not start shell on remote server: {e}"))?;
     if !(200..300).contains(&status) {
@@ -459,7 +454,7 @@ async fn run_remote_shell(srv: &Server, dir: Option<&str>, script: String, timeo
     let mut exit_code: Option<i64> = None;
     for _ in 0..80 {
         if let Ok((st, Some(val), _)) =
-            srv.plugin_request("GET", &poll_path, None, dir, &[], Some(Duration::from_secs(5))).await
+            srv.plugin_request("GET", &poll_path, None, None, &[], Some(Duration::from_secs(5))).await
             && (200..300).contains(&st)
         {
             let data = val.get("data").unwrap_or(&val);
@@ -472,7 +467,7 @@ async fn run_remote_shell(srv: &Server, dir: Option<&str>, script: String, timeo
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    let _ = srv.plugin_request("DELETE", &poll_path, None, dir, &[], Some(Duration::from_secs(5))).await;
+    let _ = srv.plugin_request("DELETE", &poll_path, None, None, &[], Some(Duration::from_secs(5))).await;
 
     match exit_code {
         Some(0) => Ok(()),
@@ -482,7 +477,7 @@ async fn run_remote_shell(srv: &Server, dir: Option<&str>, script: String, timeo
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn install_remote_via_shell(srv: &Server, dir: Option<&str>) -> Result<String, String> {
+async fn install_remote_via_shell(srv: &Server) -> Result<String, String> {
     // Keep every `sh -c` command well under Linux's 128 KiB `MAX_ARG_STRLEN` limit by creating
     // plugin directories first and writing each plugin in <= 36 KiB base64 chunks (a multiple of 4
     // so every chunk decodes independently without padding issues).
@@ -490,14 +485,14 @@ async fn install_remote_via_shell(srv: &Server, dir: Option<&str>) -> Result<Str
     let init_script = String::from(
         "set -e; CFG=\"${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mkdir -p \"$CFG\" \"$ALT\"",
     );
-    run_remote_shell(srv, dir, init_script, 15_000).await?;
+    run_remote_shell(srv, init_script, 15_000).await?;
 
     for (filename, source) in super::BUNDLED_PLUGINS {
         let legacy = format!("{}.js", filename.trim_end_matches(".ts"));
         let check_script = format!(
             "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; for D in \"$CFG\" \"$ALT\"; do if [ -f \"$D/{legacy}\" ]; then test ! -e \"$D/{legacy}.pre-typescript\"; fi; done"
         );
-        run_remote_shell(srv, dir, check_script, 15_000).await?;
+        run_remote_shell(srv, check_script, 15_000).await?;
         let encoded = base64_encode(opencode_kit::plugin_install::stamped(filename, source).as_bytes());
         let bytes = encoded.as_bytes();
         for (idx, chunk) in bytes.chunks(CHUNK_B64_BYTES).enumerate() {
@@ -506,12 +501,12 @@ async fn install_remote_via_shell(srv: &Server, dir: Option<&str>) -> Result<Str
             let script = format!(
                 "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; printf '%s' '{chunk_str}' | base64 -d {redir} \"$CFG/{filename}.installing\""
             );
-            run_remote_shell(srv, dir, script, 15_000).await?;
+            run_remote_shell(srv, script, 15_000).await?;
         }
         let copy_script = format!(
             "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; cp \"$CFG/{filename}.installing\" \"$ALT/{filename}.installing\"; for D in \"$CFG\" \"$ALT\"; do mv \"$D/{filename}.installing\" \"$D/{filename}\"; if [ -f \"$D/{legacy}\" ]; then mv \"$D/{legacy}\" \"$D/{legacy}.pre-typescript\"; fi; done"
         );
-        run_remote_shell(srv, dir, copy_script, 15_000).await?;
+        run_remote_shell(srv, copy_script, 15_000).await?;
     }
     Ok(format!("{} plugins on remote server", super::BUNDLED_PLUGINS.len()))
 }
@@ -549,7 +544,7 @@ async fn probe_remote_ponytail(srv: &Server) -> PonytailStatus {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn install_remote_ponytail_via_shell(srv: &Server, dir: Option<&str>) -> Result<String, String> {
+async fn install_remote_ponytail_via_shell(srv: &Server) -> Result<String, String> {
     let script = concat!(
         "set -e; ",
         "if command -v npx >/dev/null 2>&1 && npx -y skills add DietrichGebert/ponytail -g -y; then exit 0; fi; ",
@@ -559,7 +554,7 @@ async fn install_remote_ponytail_via_shell(srv: &Server, dir: Option<&str>) -> R
         "(curl -fsSL \"$URL1\" || curl -fsSL \"$URL2\") | tee \"$HOME/.agents/skills/ponytail/SKILL.md\" \"$HOME/.opencode/skills/ponytail/SKILL.md\" >/dev/null"
     )
     .to_owned();
-    run_remote_shell(srv, dir, script, 45_000).await?;
+    run_remote_shell(srv, script, 45_000).await?;
     std::thread::sleep(Duration::from_millis(600));
     match probe_remote_ponytail(srv).await {
         PonytailStatus::Installed(path) => Ok(path),

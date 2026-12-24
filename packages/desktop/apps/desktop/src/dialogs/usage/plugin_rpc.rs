@@ -321,10 +321,12 @@ pub async fn try_fetch_via_plugin(
         input.insert("directory".to_owned(), Value::String(dir.to_owned()));
     }
     let body = json!({ "input": Value::Object(input) });
-    let (status, json_body, _text) = srv
-        .plugin_request("POST", RPC_SNAPSHOT_PATH, Some(body), active_dir, &[], Some(RPC_TIMEOUT))
-        .await
-        .ok()?;
+    let request = |dir| srv.plugin_request("POST", RPC_SNAPSHOT_PATH, Some(body.clone()), dir, &[], Some(RPC_TIMEOUT));
+    let (status, json_body, _text) = match request(active_dir).await.ok()? {
+        // The project open here may not exist on that server.
+        (404, _, text) if active_dir.is_some() && text.contains("LocationNotFoundError") => request(None).await.ok()?,
+        reply => reply,
+    };
     if !(200..300).contains(&status) {
         return None;
     }

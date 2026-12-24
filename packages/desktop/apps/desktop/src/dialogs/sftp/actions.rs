@@ -460,15 +460,9 @@ pub(super) fn install_plugin(s: &mut App, tx: &mut Tx) {
             st.load = LoadState::InstallingPlugin;
         }
         tx.instant();
-        let active_dir = crate::settings::SettingsHost::active_session_directory(s)
-            .or_else(|| s.projects.first().map(|p| p.directory.as_str().to_owned()).filter(|d| !d.is_empty()));
         let deliver = s.deliverer();
         let _ = std::thread::Builder::new().name("sftp-install-plugin".to_owned()).spawn(move || {
-            let res = opencode_kit::async_task::block_on_fast(rpc::install_sftp_plugin(
-                is_local,
-                &srv,
-                active_dir.as_deref(),
-            ));
+            let res = opencode_kit::async_task::block_on_fast(rpc::install_sftp_plugin(is_local, &srv));
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                 match res {
                     Ok(()) => {

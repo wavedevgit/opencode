@@ -354,11 +354,9 @@ pub async fn rename_entry(srv: &Server, old_path: &str, new_path: &str) -> Resul
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn install_sftp_plugin(
-    is_local: bool,
-    srv: &Server,
-    active_dir: Option<&str>,
-) -> Result<(), String> {
+/// Installs the SFTP plugin for all of a server's projects, so a remote install names no project folder: the one open
+/// here may not exist there.
+pub async fn install_sftp_plugin(is_local: bool, srv: &Server) -> Result<(), String> {
     let source = crate::dialogs::enhancements::SFTP_PLUGIN_SOURCE;
     if is_local {
         let Some(home) = std::env::var_os("HOME")
@@ -390,7 +388,7 @@ pub async fn install_sftp_plugin(
     );
     let body = json!({ "command": script, "timeout": 20_000 });
     let (status, json_body, text_body) = srv
-        .plugin_request("POST", "/api/shell", Some(body), active_dir, &[], Some(Duration::from_secs(15)))
+        .plugin_request("POST", "/api/shell", Some(body), None, &[], Some(Duration::from_secs(15)))
         .await
         .map_err(|e| format!("Could not start remote installer: {e}"))?;
     if !(200..300).contains(&status) {
@@ -407,7 +405,7 @@ pub async fn install_sftp_plugin(
     let mut exit_code: Option<i64> = None;
     for _ in 0..80 {
         if let Ok((st, Some(val), _)) =
-            srv.plugin_request("GET", &poll_path, None, active_dir, &[], Some(Duration::from_secs(5))).await
+            srv.plugin_request("GET", &poll_path, None, None, &[], Some(Duration::from_secs(5))).await
             && (200..300).contains(&st)
         {
             let data = val.get("data").unwrap_or(&val);
@@ -419,7 +417,7 @@ pub async fn install_sftp_plugin(
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let _ = srv.plugin_request("DELETE", &poll_path, None, active_dir, &[], Some(Duration::from_secs(5))).await;
+    let _ = srv.plugin_request("DELETE", &poll_path, None, None, &[], Some(Duration::from_secs(5))).await;
     match exit_code {
         Some(0) => {
             std::thread::sleep(Duration::from_millis(650));
