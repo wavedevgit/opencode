@@ -65,6 +65,8 @@ pub enum DesktopToastAction {
     Native(NativeButton),
     /// A button of the toast a check for updates ends in (`crate::updater`).
     Updater(crate::updater::UpdateButton),
+    /// Opens Settings › Enhancements, from a notice that newer plugins or a newer app exist.
+    OpenEnhancements,
     /// Stops an adopted mismatched local background service and starts the bundled CLI.
     #[cfg(not(target_arch = "wasm32"))]
     RestartLocalServer,
@@ -157,6 +159,11 @@ impl ToastHost for App {
             DesktopToastAction::Native(_) | DesktopToastAction::Plugin(_) | DesktopToastAction::Updater(_) => {
                 ActionMeta { key: "toast-action", label: String::new(), dedup: String::new() }
             }
+            DesktopToastAction::OpenEnhancements => ActionMeta {
+                key: "toast-open-enhancements",
+                label: "Open settings".to_owned(),
+                dedup: "open-enhancements".to_owned(),
+            },
             #[cfg(not(target_arch = "wasm32"))]
             DesktopToastAction::RestartLocalServer => ActionMeta {
                 key: "toast-restart-local-server",
@@ -196,6 +203,11 @@ impl ToastHost for App {
                 NativeButton::OpenSkippedSession => crate::crash_notice::open_anyway(self, id, tx),
                 NativeButton::ExportLogs => self.export_logs(),
             },
+            DesktopToastAction::OpenEnhancements => {
+                dismiss_id(self, id);
+                self.open_settings_at(crate::settings::pages::Page::Enhancements);
+                tx.instant();
+            }
             DesktopToastAction::Updater(button) => crate::updater::toast_pressed(self, id, button, tx),
             #[cfg(not(target_arch = "wasm32"))]
             DesktopToastAction::RestartLocalServer => crate::servers::sidecar::restart_from_toast(self, tx),

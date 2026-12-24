@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use opencode_feature_settings::pages::enhanced_build::{BuildCheck, EnhancedBuild};
-use opencode_kernel::{AppFeedback as _, KernelBuilder, Slot};
+use opencode_kernel::{KernelBuilder, Slot};
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kit::client::Server;
 use opencode_kit::plugin_install::{self, Stamp};
@@ -11,6 +11,8 @@ use opencode_kit::plugin_install::{self, Stamp};
 use serde_json::{Value, json};
 
 use crate::App;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::status_toast::{self, DesktopToastAction, Entry, ToastAction};
 
 /// Installed plugins by file name; `None` for one installed before plugins carried a commit.
 pub type Versions = BTreeMap<String, Option<Stamp>>;
@@ -54,13 +56,20 @@ pub fn poll_startup(s: &mut App) -> bool {
     s.kernel.slots.get_mut(&UPDATES).started = true;
     #[cfg(not(target_arch = "wasm32"))]
     if plugins_on_disk_outdated() {
-        s.toast_say(
-            "Plugin updates available".to_owned(),
-            "This app has newer enhancement plugins. Update them in Settings › Enhancements.".to_owned(),
-        );
+        notify(s, "Plugin updates available", "This app has newer enhancement plugins.".to_owned());
     }
     run_check(s, true);
     true
+}
+
+/// A notice whose button opens Settings › Enhancements. It stays longer than a plain one, to leave time to press it.
+#[cfg(not(target_arch = "wasm32"))]
+fn notify(s: &mut App, title: &str, description: String) {
+    let entry = Entry {
+        action: Some(ToastAction::Custom(DesktopToastAction::OpenEnhancements)),
+        ..Entry::new(title, Some(description), false)
+    };
+    status_toast::show(s, entry, Some(20.0));
 }
 
 pub fn check(s: &mut App) {
@@ -81,10 +90,7 @@ fn run_check(s: &mut App, announce: bool) {
             deliver(Box::new(move |s: &mut App, tx: &mut rune::Tx| {
                 if announce && let BuildCheck::Behind { commits, .. } = &check {
                     let noun = if *commits == 1 { "commit" } else { "commits" };
-                    s.toast_say(
-                        "OpenCode Enhanced update available".to_owned(),
-                        format!("{commits} new {noun}. See Settings › Enhancements."),
-                    );
+                    notify(s, "OpenCode Enhanced update available", format!("{commits} new {noun} on your fork."));
                 }
                 set(s, check);
                 tx.instant();
