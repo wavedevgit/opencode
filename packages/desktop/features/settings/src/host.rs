@@ -258,6 +258,14 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         None
     }
     fn select_enhancements_server(&mut self, _server: &ServerKey, _tx: &mut Tx) {}
+    /// This app's commit and what the last update check found.
+    fn enhanced_build(&self) -> crate::pages::enhanced_build::EnhancedBuild {
+        crate::pages::enhanced_build::EnhancedBuild::default()
+    }
+    fn enhanced_build_revision(&self) -> u64 {
+        0
+    }
+    fn check_enhanced_build(&mut self) {}
     fn enhancements_servers_revision(&self) -> u64 {
         0
     }

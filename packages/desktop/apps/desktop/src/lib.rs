@@ -297,6 +297,7 @@ pub(crate) fn init_features() {
         keymap::init();
         rune_mcp::init();
         updater::init();
+        dialogs::enhancements::updates::init();
         settings::init();
         #[cfg(feature = "office")]
         office::init();

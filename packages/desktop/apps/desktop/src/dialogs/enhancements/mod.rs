@@ -9,6 +9,7 @@
 pub mod acp_harnesses;
 pub mod ponytail;
 pub mod servers;
+pub mod updates;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -31,14 +32,8 @@ pub const OVERLAY_ID: &str = "dialog.enhancements_required";
 const TITLE: TextStyle = TextStyle::new(15.0, 530.0).lh(20.0).tracking(-0.13);
 
 #[cfg(not(target_arch = "wasm32"))]
-const ENHANCEMENTS_PLUGIN_SOURCE: &str = "\
-// OpenCode Enhanced companion plugin\n\
-export default {\n\
-  id: \"opencode-enhancements\",\n\
-  async setup() {\n\
-    return () => {}\n\
-  },\n\
-}\n";
+const ENHANCEMENTS_PLUGIN_SOURCE: &str =
+    include_str!("../../../../../../plugins/enhancements/opencode-enhancements.ts");
 
 #[cfg(not(target_arch = "wasm32"))]
 const USAGE_PLUGIN_SOURCE: &str =
@@ -287,6 +282,7 @@ fn blocks_ponytail_modal(s: &App) -> bool {
 }
 
 pub fn recheck(s: &mut App, tx: &mut Tx) {
+    updates::check(s);
     dispatch(s, Event::ManualRecheck, tx);
     ponytail::recheck(s, tx);
     crate::settings::pages::extensions::load(s);
@@ -386,6 +382,9 @@ fn poll_startup(s: &mut App, tx: &mut Tx) -> bool {
     }
     let blocking = blocks_ponytail_modal(s);
     if ponytail::poll_startup(s, tx, blocking) {
+        changed = true;
+    }
+    if updates::poll_startup(s) {
         changed = true;
     }
     changed

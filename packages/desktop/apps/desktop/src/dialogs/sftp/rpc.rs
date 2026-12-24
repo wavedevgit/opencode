@@ -384,7 +384,7 @@ pub async fn install_sftp_plugin(
         return Ok(());
     }
 
-    let encoded = base64_encode(source.as_bytes());
+    let encoded = base64_encode(opencode_kit::plugin_install::stamped("opencode-sftp.ts", source).as_bytes());
     let script = format!(
         "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mkdir -p \"$CFG\" \"$ALT\"; for D in \"$CFG\" \"$ALT\"; do if [ -f \"$D/opencode-sftp.js\" ]; then test ! -e \"$D/opencode-sftp.js.pre-typescript\"; fi; done; printf '%s' '{encoded}' | base64 -d | tee \"$CFG/opencode-sftp.ts.installing\" \"$ALT/opencode-sftp.ts.installing\" >/dev/null; for D in \"$CFG\" \"$ALT\"; do mv \"$D/opencode-sftp.ts.installing\" \"$D/opencode-sftp.ts\"; if [ -f \"$D/opencode-sftp.js\" ]; then mv \"$D/opencode-sftp.js\" \"$D/opencode-sftp.js.pre-typescript\"; fi; done"
     );

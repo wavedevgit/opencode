@@ -6,6 +6,7 @@ pub mod about;
 pub mod acp_harnesses;
 pub mod appearance;
 pub mod console_link;
+pub mod enhanced_build;
 pub mod enhancements;
 pub mod experimental;
 pub mod extensions;

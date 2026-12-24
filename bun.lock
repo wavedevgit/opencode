@@ -487,6 +487,15 @@
         "@opencode/plugin": "^2.0.27 || ^0.0.0-dev",
       },
     },
+    "packages/plugins/enhancements": {
+      "name": "@opencode/plugin-enhancements",
+      "devDependencies": {
+        "@opencode/plugin": "workspace:*",
+        "@tsconfig/bun": "catalog:",
+        "@types/bun": "catalog:",
+        "@typescript/native": "catalog:",
+      },
+    },
     "packages/plugins/figma": {
       "name": "@opencode/plugin-figma",
       "version": "2.6.7",
@@ -1563,6 +1572,8 @@
     "@opencode/plugin-cloudflare-artifacts": ["@opencode/plugin-cloudflare-artifacts@workspace:packages/plugins/cloudflare-artifacts"],
 
     "@opencode/plugin-enhanced-usage": ["@opencode/plugin-enhanced-usage@workspace:packages/plugins/usage"],
+
+    "@opencode/plugin-enhancements": ["@opencode/plugin-enhancements@workspace:packages/plugins/enhancements"],
 
     "@opencode/plugin-figma": ["@opencode/plugin-figma@workspace:packages/plugins/figma"],
 

@@ -88,6 +88,9 @@ fn main() {
         write_disk_builtins_stub(out_path);
     }
     embed_build_commit(manifest_path, track_git_head);
+    if track_git_head {
+        embed_plugin_commits(manifest_path);
+    }
     if env("CARGO_CFG_TARGET_OS").as_deref() != Some("windows") {
         return;
     }
@@ -197,6 +200,39 @@ fn embed_build_commit(manifest_dir: &std::path::Path, track_git_head: bool) {
         println!("cargo:rustc-env=OPENCODE_RUNE_COMMIT={sha}");
         println!("cargo:rustc-env=OPENCODE_RUNE_BUILD_STAMP={{\"sha\":\"{sha}\"}}");
     }
+}
+
+/// The commit each bundled server plugin last changed in (`OPENCODE_ENHANCED_PLUGIN_COMMITS`), as
+/// `file=commit@unix-time` pairs. A plugin with uncommitted changes gets a `+` and the build's time.
+fn embed_plugin_commits(manifest_dir: &std::path::Path) {
+    const PLUGINS: &[&str] = &[
+        "../../../plugins/enhancements/opencode-enhancements.ts",
+        "../../../plugins/usage/opencode-usage.ts",
+        "../../../plugins/auto-resume/opencode-auto-resume.ts",
+        "../../../plugins/sftp/opencode-sftp.ts",
+        "../../../plugins/acp-harnesses/opencode-acp-harnesses.ts",
+        "../../features/settings/src/pages/servers/tailscale_plugin.ts",
+    ];
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git").args(args).current_dir(manifest_dir).output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    let stamps: Vec<String> = PLUGINS
+        .iter()
+        .filter_map(|path| {
+            println!("cargo:rerun-if-changed={path}");
+            let file = path.rsplit('/').next()?;
+            let file = if file == "tailscale_plugin.ts" { "opencode-tailscale.ts" } else { file };
+            let log = git(&["log", "-1", "--format=%H %ct", "--", path])?;
+            let (commit, time) = log.split_once(' ')?;
+            if git(&["status", "--porcelain", "--", path])?.is_empty() {
+                return Some(format!("{file}={commit}@{time}"));
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            Some(format!("{file}={commit}+@{now}"))
+        })
+        .collect();
+    println!("cargo:rustc-env=OPENCODE_ENHANCED_PLUGIN_COMMITS={}", stamps.join(";"));
 }
 
 /// The pinned `anomalyco/rune` short revision (`OPENCODE_RUNE_PIN_COMMIT`), parsed from

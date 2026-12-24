@@ -344,6 +344,7 @@ fn content_region_inputs(s: &dyn SettingsHost, p: &Pal, page: &Page, frame: &Fra
         Page::Enhancements => (
             s.enhancements_status(),
             s.enhancements_servers_revision(),
+            s.enhanced_build_revision(),
             s.ponytail_status(),
             s.acp_harnesses_revision(),
         )

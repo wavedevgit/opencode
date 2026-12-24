@@ -1,6 +1,9 @@
 //! Settings › Enhancements: shows whether the OpenCode Enhancements plugin is installed on the
 //! connected server and explains that it is required for OpenCode Enhanced features.
 
+use std::collections::BTreeMap;
+
+use opencode_kit::plugin_install::{self, Stamp};
 use opencode_kit::model::{PluginInfo, PluginSource, PluginState};
 use opencode_kit::servers::ServerKey;
 use opencode_ui::palette::{Pal, kit};
@@ -33,6 +36,8 @@ pub struct ServerEnhancementsState {
     pub loading: bool,
     pub installing: bool,
     pub plugins: Option<Vec<PluginInfo>>,
+    /// Installed plugin commits by file name; `None` when the server has not said.
+    pub versions: Option<BTreeMap<String, Option<Stamp>>>,
     pub error: Option<String>,
     pub ponytail: PonytailStatus,
 }
@@ -232,6 +237,7 @@ const ENHANCED_PLUGINS: &[EnhancedPluginEntry] = &[
 
 struct InstalledPluginRow {
     name: &'static str,
+    file: &'static str,
     detail: &'static str,
     badge: String,
     active: bool,
@@ -295,6 +301,7 @@ fn collect_enhanced_plugins_for(
                 };
                 return InstalledPluginRow {
                     name: entry.name,
+                    file: entry.files[1],
                     detail: entry.description,
                     badge,
                     active,
@@ -305,6 +312,7 @@ fn collect_enhanced_plugins_for(
             if check_local_disk && plugin_on_disk(entry.files) {
                 InstalledPluginRow {
                     name: entry.name,
+                    file: entry.files[1],
                     detail: entry.description,
                     badge: "Installed".to_owned(),
                     active: true,
@@ -314,6 +322,7 @@ fn collect_enhanced_plugins_for(
             } else {
                 InstalledPluginRow {
                     name: entry.name,
+                    file: entry.files[1],
                     detail: entry.description,
                     badge: "Not installed".to_owned(),
                     active: false,
@@ -331,11 +340,17 @@ fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(srv: &ServerEnhanc
     let plugins = collect_enhanced_plugins_for(srv.plugins.as_deref(), srv.is_local);
     let installed_count = plugins.iter().filter(|item| item.active).count();
     let any_failed = plugins.iter().any(|item| item.failed);
+    // Stamps are asked for with the plugin list, so an installed plugin without one after loading predates them.
+    let stamp = |item: &InstalledPluginRow| srv.versions.as_ref().and_then(|all| all.get(item.file)).and_then(Option::as_ref);
+    let outdated = |item: &InstalledPluginRow| item.active && !checking && plugin_install::outdated(item.file, stamp(item));
+    let updates = plugins.iter().any(outdated);
     let all_ok = installed_count == plugins.len() && !any_failed;
     let k = &kit(p);
 
     let install_label = if installing {
         "Installing…"
+    } else if all_ok && updates {
+        "Update plugins"
     } else if all_ok {
         "Reinstall plugins"
     } else if any_failed {
@@ -343,7 +358,7 @@ fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(srv: &ServerEnhanc
     } else {
         "Install enhancement plugins"
     };
-    let install_variant = if all_ok { ButtonVariant::Neutral } else { ButtonVariant::Contrast };
+    let install_variant = if all_ok && !updates { ButtonVariant::Neutral } else { ButtonVariant::Contrast };
     let key_install = srv.key.clone();
     let key_recheck = srv.key.clone();
     let slug = srv.key.as_str();
@@ -371,12 +386,15 @@ fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(srv: &ServerEnhanc
     let actions = row().w_full().gap(8.0).child(install_btn).child(recheck).child(open_ext);
 
     let mut list = col().w_full().gap(0.0);
-    for (idx, item) in plugins.into_iter().enumerate() {
+    for (idx, item) in plugins.iter().enumerate() {
+        let update = outdated(item);
         if idx > 0 {
             list = list.child(rule(1.0, p.border_muted));
         }
         let item_badge_color = if item.failed {
             p.danger
+        } else if update {
+            p.v1_icon_warning
         } else if item.active {
             p.success
         } else {
@@ -388,7 +406,10 @@ fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(srv: &ServerEnhanc
             .gap(2.0)
             .child(text(item.name).font(NAME).color(p.text).truncate())
             .child(text(item.detail).font(LINE).color(p.faint).wrap().w_full());
-        if let Some(err) = item.error {
+        if let Some(stamp) = stamp(item) {
+            info = info.child(text(format!("Commit {}", stamp.short())).font(LINE).color(p.muted).truncate());
+        }
+        if let Some(err) = item.error.clone() {
             info = info.child(text(err).font(LINE).color(p.danger).wrap().w_full());
         }
         list = list.child(
@@ -406,7 +427,7 @@ fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(srv: &ServerEnhanc
                         .py(2.0)
                         .radius(999.0)
                         .fill(p.layer2)
-                        .child(text(item.badge).font(LINE).color(item_badge_color)),
+                        .child(text(if update { "Update available".to_owned() } else { item.badge.clone() }).font(LINE).color(item_badge_color)),
                 ),
         );
     }
@@ -474,6 +495,7 @@ fn fallback_server_state<H: SettingsHost>(s: &H) -> ServerEnhancementsState {
         loading: matches!(status, EnhancementsStatus::Checking),
         installing: matches!(status, EnhancementsStatus::Installing),
         plugins: s.settings_pages().extensions.plugins.as_ref().and_then(|r| r.as_ref().ok()).cloned(),
+        versions: None,
         error: None,
         ponytail: s.ponytail_status(),
     }
@@ -538,6 +560,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let acp_state = s.acp_harnesses_state(&active.key);
 
     body = body
+        .child(super::enhanced_build::card::<H>(&s.enhanced_build(), p))
         .child(server_plugins_card::<H>(active, p))
         .child(super::acp_harnesses::card_for::<H>(active, p, &acp_state))
         .child(ponytail_card_for::<H>(active, p))

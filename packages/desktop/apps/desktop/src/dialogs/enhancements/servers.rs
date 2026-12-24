@@ -23,6 +23,7 @@ struct Entry {
     loading: bool,
     installing: bool,
     plugins: Option<Vec<PluginInfo>>,
+    versions: Option<super::updates::Versions>,
     error: Option<String>,
     generation: u64,
     ponytail: PonytailStatus,
@@ -40,6 +41,7 @@ static SERVERS: Slot<ServersSlot> = Slot::new();
 
 pub fn register(builder: &mut KernelBuilder<App>) {
     builder.register_slot(&SERVERS);
+    super::updates::register(builder);
 }
 
 pub fn revision(s: &App) -> u64 {
@@ -103,6 +105,7 @@ pub fn list(s: &App) -> Vec<ServerEnhancementsState> {
                 loading: entry.is_some_and(|e| e.loading),
                 installing: entry.is_some_and(|e| e.installing),
                 plugins: entry.and_then(|e| e.plugins.clone()),
+                versions: entry.and_then(|e| e.versions.clone()),
                 error: entry.and_then(|e| e.error.clone()),
                 ponytail,
             }
@@ -160,8 +163,9 @@ fn refresh_target(s: &mut App, target: TargetServer) {
             } else {
                 Some(opencode_kit::async_task::block_on_fast(probe_remote_ponytail(&client)))
             };
+            let versions = opencode_kit::async_task::block_on_fast(super::updates::installed_on(&client));
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
-                apply_probe(s, &key, generation, fetched, remote_ponytail, tx);
+                apply_probe(s, &key, generation, fetched, versions, remote_ponytail, tx);
             }));
         });
     }
@@ -176,6 +180,7 @@ fn apply_probe(
     key: &ServerKey,
     generation: u64,
     fetched: Option<Vec<PluginInfo>>,
+    versions: Option<super::updates::Versions>,
     remote_ponytail: Option<PonytailStatus>,
     tx: &mut Tx,
 ) {
@@ -184,6 +189,7 @@ fn apply_probe(
         && entry.generation == generation
     {
         entry.loading = false;
+        entry.versions = versions;
         match fetched {
             Some(list) => {
                 entry.plugins = Some(list);
@@ -376,6 +382,7 @@ fn install_target(s: &mut App, target: TargetServer) {
                         entry.error = Some(err.clone());
                     } else {
                         entry.error = None;
+                        entry.versions = Some(super::updates::just_installed());
                     }
                     slot.revision = slot.revision.wrapping_add(1);
                 }
@@ -491,7 +498,7 @@ async fn install_remote_via_shell(srv: &Server, dir: Option<&str>) -> Result<Str
             "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; for D in \"$CFG\" \"$ALT\"; do if [ -f \"$D/{legacy}\" ]; then test ! -e \"$D/{legacy}.pre-typescript\"; fi; done"
         );
         run_remote_shell(srv, dir, check_script, 15_000).await?;
-        let encoded = base64_encode(source.as_bytes());
+        let encoded = base64_encode(opencode_kit::plugin_install::stamped(filename, source).as_bytes());
         let bytes = encoded.as_bytes();
         for (idx, chunk) in bytes.chunks(CHUNK_B64_BYTES).enumerate() {
             let chunk_str = std::str::from_utf8(chunk).unwrap_or("");

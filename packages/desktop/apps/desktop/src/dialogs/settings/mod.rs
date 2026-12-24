@@ -186,6 +186,15 @@ impl SettingsHost for App {
     fn select_enhancements_server(&mut self, server: &ServerKey, tx: &mut Tx) {
         crate::dialogs::enhancements::servers::select(self, server, tx);
     }
+    fn enhanced_build(&self) -> pages::enhanced_build::EnhancedBuild {
+        crate::dialogs::enhancements::updates::build(self)
+    }
+    fn enhanced_build_revision(&self) -> u64 {
+        crate::dialogs::enhancements::updates::revision(self)
+    }
+    fn check_enhanced_build(&mut self) {
+        crate::dialogs::enhancements::updates::check(self);
+    }
     fn enhancements_servers_revision(&self) -> u64 {
         crate::dialogs::enhancements::servers::revision(self)
     }
