@@ -48,7 +48,7 @@ pub(super) fn card<H: SettingsHost + PopupHost + 'static>(build: &EnhancedBuild,
         BuildCheck::Behind { commits, .. } => {
             let count = if *commits == 1 { "1 new commit is".to_owned() } else { format!("{commits} new commits are") };
             Some(format!(
-                "{count} on your fork's dev branch. To update, run git pull and then bash install-enhanced.sh in your opencode folder."
+                "{count} on your fork's dev branch. To update, run git pull and then bash install-enhanced.sh --from-github in your opencode folder."
             ))
         }
         BuildCheck::Unpublished => Some("This build's commit is not on GitHub, so it can't be compared.".to_owned()),

@@ -1,0 +1,73 @@
+# Builds OpenCode Enhanced for Linux x64 on GitHub's free runners. `bash install-enhanced.sh --from-github` installs it.
+name: build-enhanced
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - packages/desktop/**
+      - packages/plugins/**
+      - .github/workflows/build-enhanced.yml
+  workflow_dispatch:
+
+concurrency:
+  group: build-enhanced-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  OPENCODE_RUNE_BUILD_CHANNEL: stable
+
+jobs:
+  linux:
+    if: github.repository != 'anomalyco/opencode'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      # The build stamps each plugin with the commit it last changed in, so it needs the history without old files.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld cmake pkg-config nasm binutils zstd jq \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev
+
+      - name: Install Rust toolchain
+        working-directory: packages/desktop
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: packages/desktop
+
+      - name: Build
+        working-directory: packages/desktop
+        run: |
+          pins=$(OPENCODE_CHANNEL=latest bash ../../.github/release/engine-feed.sh --resolve-linux-pins x64) ||
+            pins=$(OPENCODE_CHANNEL=dev bash ../../.github/release/engine-feed.sh --resolve-linux-pins x64)
+          pin() { sed -n "s/^$1=//p" <<< "$pins"; }
+          export OPENCODE_BROWSER_ENGINE_TRUST="sha256:$(pin browser_wrapper_sha256)"
+          export OPENCODE_BROWSER_CEF_TRUST="sha256:$(pin browser_cef_sha256)"
+          export OPENCODE_OFFICE_ENGINE_TRUST="sha256:$(pin office_sha256)"
+          cargo build --locked --profile release-thin -p opencode-desktop
+          target/release-thin/opencode-desktop --version | tee /dev/stderr | grep -qF "(stable)"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp target/release-thin/opencode-desktop "$RUNNER_TEMP/out/opencode-enhanced"
+          (cd "$RUNNER_TEMP/out" && sha256sum opencode-enhanced > SHA256SUMS)
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opencode-enhanced-linux-x64
+          path: ${{ runner.temp }}/out
+          retention-days: 30
