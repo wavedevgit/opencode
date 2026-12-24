@@ -1494,6 +1494,7 @@ export class AcpProcessConnection {
 class UsageUnavailable extends Error {}
 
 const USAGE_TIMEOUT_MS = 14_000
+const USAGE_COMMAND_WAIT_MS = 3_000
 const USAGE_FRESH_MS = 3 * 60 * 1000
 const MAX_COMMAND_OUTPUT = 256 * 1024
 /** The last reading of each agent. Every location runs its own controller, and they share one login. */
@@ -1879,19 +1880,18 @@ export class BaseAcpHarness {
     const deadline = Date.now() + USAGE_TIMEOUT_MS
     const left = () => Math.max(1, deadline - Date.now())
     try {
-      const announced = new Promise<boolean>((resolve) => {
-        const apply = conn.onCommandsDiscovered
-        conn.onCommandsDiscovered = (available) => {
-          apply?.(available)
-          if (available.some((item) => String(field(item, "name")).replace(/^\//, "") === name)) return resolve(true)
-          // The list may still grow for a moment after the first announcement.
-          if (available.length > 0) setTimeout(() => resolve(false), 1000).unref()
-        }
-        setTimeout(() => resolve(false), COMMANDS_WAIT_MS).unref()
-      })
+      let announced = false
+      const apply = conn.onCommandsDiscovered
+      conn.onCommandsDiscovered = (available) => {
+        apply?.(available)
+        announced ||= available.some((item) => String(field(item, "name")).replace(/^\//, "") === name)
+      }
       await conn.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "opencode-acp-harnesses", version: VERSION } }, left())
       const session = await conn.request("session/new", { cwd: conn.workspaceDir, mcpServers: [] }, left())
-      if (!(await announced)) throw new UsageUnavailable(`This version of ${this.name} does not report usage. Update it and try again.`)
+      // Agents announce their commands once the session is up, and some add to the list a moment later.
+      const until = Date.now() + Math.min(USAGE_COMMAND_WAIT_MS, left())
+      while (!announced && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50))
+      if (!announced) throw new UsageUnavailable(`${this.name} did not offer its usage report. Refresh, or update it if this stays.`)
       let text = ""
       conn.updateListeners.add((params) => {
         const update = object(params.update)

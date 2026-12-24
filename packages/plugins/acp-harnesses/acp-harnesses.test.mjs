@@ -1385,7 +1385,9 @@ test("agents are asked for usage only on refresh, and only through a command the
       const msg = JSON.parse(line)
       if (msg.method === "session/new") {
         send({ id: msg.id, result: { sessionId: "s" } })
-        send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: ${JSON.stringify(announce)} }] } } })
+        const announce = (names) => send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "available_commands_update", availableCommands: names.map((name) => ({ name })) } } })
+        announce(["plan"])
+        setTimeout(() => announce(["plan", ${JSON.stringify(announce)}]), 1200)
         return
       }
       if (msg.method === "session/prompt") {
