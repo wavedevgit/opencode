@@ -241,21 +241,11 @@ pub async fn set_expose(srv: &Server, enabled: bool) -> Result<Status, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn install_plugin_files() -> Result<(), String> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
+    let primary = opencode_kit::plugin_install::global_plugins_dir()
         .ok_or_else(|| "Could not locate home directory".to_owned())?;
-    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let primary = xdg_config.join("opencode").join("plugins");
     std::fs::create_dir_all(&primary).map_err(|e| format!("Could not create {}: {e}", primary.display()))?;
     opencode_kit::plugin_install::write(&primary.join(PLUGIN_FILE_NAME), PLUGIN_SOURCE)?;
-    let secondary = home.join(".opencode").join("plugins");
-    if std::fs::create_dir_all(&secondary).is_ok() {
-        opencode_kit::plugin_install::write(&secondary.join(PLUGIN_FILE_NAME), PLUGIN_SOURCE)?;
-    }
+    opencode_kit::plugin_install::remove_legacy_duplicates(&[PLUGIN_FILE_NAME]);
     Ok(())
 }
 

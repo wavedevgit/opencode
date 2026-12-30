@@ -1,6 +1,6 @@
 //! Multi-server enhancement plugin status probing and installation across all connected OpenCode servers.
 //!
-//! Local servers install directly to `~/.config/opencode/plugins/` and `~/.opencode/plugins/`.
+//! Local servers install directly to `~/.config/opencode/plugins/`.
 //! Remote servers install via stock `POST /api/shell` so no custom server patches are required.
 
 use std::collections::HashMap;
@@ -483,14 +483,14 @@ async fn install_remote_via_shell(srv: &Server) -> Result<String, String> {
     // so every chunk decodes independently without padding issues).
     const CHUNK_B64_BYTES: usize = 36_000;
     let init_script = String::from(
-        "set -e; CFG=\"${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mkdir -p \"$CFG\" \"$ALT\"",
+        "set -e; CFG=\"${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}/plugins\"; mkdir -p \"$CFG\"",
     );
     run_remote_shell(srv, init_script, 15_000).await?;
 
     for (filename, source) in super::BUNDLED_PLUGINS {
         let legacy = format!("{}.js", filename.trim_end_matches(".ts"));
         let check_script = format!(
-            "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; for D in \"$CFG\" \"$ALT\"; do if [ -f \"$D/{legacy}\" ]; then test ! -e \"$D/{legacy}.pre-typescript\"; fi; done"
+            "set -e; CFG=\"${{OPENCODE_CONFIG_DIR:-${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode}}/plugins\"; if [ -f \"$CFG/{legacy}\" ]; then test ! -e \"$CFG/{legacy}.pre-typescript\"; fi"
         );
         run_remote_shell(srv, check_script, 15_000).await?;
         let encoded = base64_encode(opencode_kit::plugin_install::stamped(filename, source).as_bytes());
@@ -499,14 +499,14 @@ async fn install_remote_via_shell(srv: &Server) -> Result<String, String> {
             let chunk_str = std::str::from_utf8(chunk).unwrap_or("");
             let redir = if idx == 0 { ">" } else { ">>" };
             let script = format!(
-                "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; printf '%s' '{chunk_str}' | base64 -d {redir} \"$CFG/{filename}.installing\""
+                "set -e; CFG=\"${{OPENCODE_CONFIG_DIR:-${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode}}/plugins\"; printf '%s' '{chunk_str}' | base64 -d {redir} \"$CFG/{filename}.installing\""
             );
             run_remote_shell(srv, script, 15_000).await?;
         }
-        let copy_script = format!(
-            "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; cp \"$CFG/{filename}.installing\" \"$ALT/{filename}.installing\"; for D in \"$CFG\" \"$ALT\"; do mv \"$D/{filename}.installing\" \"$D/{filename}\"; if [ -f \"$D/{legacy}\" ]; then mv \"$D/{legacy}\" \"$D/{legacy}.pre-typescript\"; fi; done"
+        let move_script = format!(
+            "set -e; CFG=\"${{OPENCODE_CONFIG_DIR:-${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode}}/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mv \"$CFG/{filename}.installing\" \"$CFG/{filename}\"; if [ -f \"$CFG/{legacy}\" ]; then mv \"$CFG/{legacy}\" \"$CFG/{legacy}.pre-typescript\"; fi; if [ \"$ALT\" != \"$CFG\" ]; then rm -f \"$ALT/{filename}\" \"$ALT/{legacy}\"; fi"
         );
-        run_remote_shell(srv, copy_script, 15_000).await?;
+        run_remote_shell(srv, move_script, 15_000).await?;
     }
     Ok(format!("{} plugins on remote server", super::BUNDLED_PLUGINS.len()))
 }

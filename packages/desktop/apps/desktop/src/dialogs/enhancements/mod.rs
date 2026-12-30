@@ -1,10 +1,10 @@
 //! Startup check, auto-installer, and modal requiring the OpenCode Enhancements plugin, plus
 //! global detection, installation, and startup recommendation for the Ponytail skill.
 //!
-//! Checks `~/.opencode/plugins/` and the connected server's plugins once on startup (and whenever
+//! Checks `~/.config/opencode/plugins/` and the connected server's plugins once on startup (and whenever
 //! re-checked from Settings › Enhancements). If no active enhancements plugin is found, opens a
 //! startup modal explaining that the plugin is required and offering one-click auto-install to
-//! `~/.opencode/plugins/opencode-enhancements.js`.
+//! `~/.config/opencode/plugins/`.
 
 pub mod acp_harnesses;
 pub mod ponytail;
@@ -195,31 +195,22 @@ struct SlotState {
 static ENHANCEMENTS: Slot<SlotState> = Slot::new();
 
 #[cfg(not(target_arch = "wasm32"))]
-fn plugin_install_dirs() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    else {
-        return Vec::new();
-    };
-    let mut dirs = Vec::new();
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(xdg).join("opencode").join("plugins"));
-    } else {
-        dirs.push(home.join(".config").join("opencode").join("plugins"));
-    }
-    dirs.push(home.join(".opencode").join("plugins"));
-    dirs
+pub(super) fn plugin_install_dir() -> Option<PathBuf> {
+    opencode_kit::plugin_install::global_plugins_dir()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_legacy_bundled_duplicates() {
+    let filenames: Vec<&str> = BUNDLED_PLUGINS.iter().map(|(filename, _)| *filename).collect();
+    opencode_kit::plugin_install::remove_legacy_duplicates(&filenames);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn installed_on_disk() -> Option<String> {
-    let dirs = plugin_install_dirs();
-    if dirs.is_empty() {
-        return None;
-    }
-    let all_present = BUNDLED_PLUGINS.iter().all(|(filename, _)| dirs.iter().any(|dir| dir.join(filename).exists()));
+    let dir = plugin_install_dir()?;
+    let all_present = BUNDLED_PLUGINS.iter().all(|(filename, _)| dir.join(filename).exists());
     if all_present {
+        remove_legacy_bundled_duplicates();
         Some(format!("{} plugins in ~/.config/opencode/plugins/", BUNDLED_PLUGINS.len()))
     } else {
         None
@@ -233,23 +224,19 @@ fn installed_on_disk() -> Option<String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn install_to_disk() -> Result<String, String> {
-    let dirs = plugin_install_dirs();
-    if dirs.is_empty() {
-        return Err("Could not resolve home directory".to_owned());
+    let dir = plugin_install_dir().ok_or_else(|| "Could not resolve home directory".to_owned())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    for (filename, source) in BUNDLED_PLUGINS {
+        let path = dir.join(filename);
+        opencode_kit::plugin_install::write(&path, source)?;
     }
-    for dir in &dirs {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-        for (filename, source) in BUNDLED_PLUGINS {
-            let path = dir.join(filename);
-            opencode_kit::plugin_install::write(&path, source)?;
-        }
-    }
+    remove_legacy_bundled_duplicates();
     Ok(format!("{} plugins in ~/.config/opencode/plugins/", BUNDLED_PLUGINS.len()))
 }
 
 #[cfg(target_arch = "wasm32")]
 fn install_to_disk() -> Result<String, String> {
-    Err("Auto-install to ~/.opencode/plugins/ is only available in the native desktop app.".to_owned())
+    Err("Auto-install to ~/.config/opencode/plugins/ is only available in the native desktop app.".to_owned())
 }
 
 pub fn status(s: &App) -> EnhancementsStatus {
@@ -410,10 +397,10 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let title = "Enhancement plugins required";
     let detail = match reason {
         MissingReason::NotInstalled => {
-            "The OpenCode Enhanced plugins (Enhancements, Usage, Tailscale, Auto Resume, SFTP, External Coding Agents) are not all installed. Auto-install will place them in ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
+            "The OpenCode Enhanced plugins (Enhancements, Usage, Tailscale, Auto Resume, SFTP, External Coding Agents) are not all installed. Auto-install will place them in ~/.config/opencode/plugins/."
         }
         MissingReason::ServerUnavailable => {
-            "Could not verify whether all OpenCode Enhanced plugins are installed. Auto-install will place them in ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
+            "Could not verify whether all OpenCode Enhanced plugins are installed. Auto-install will place them in ~/.config/opencode/plugins/."
         }
     };
     let k = &kit(p);

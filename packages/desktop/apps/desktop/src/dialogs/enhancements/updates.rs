@@ -146,11 +146,12 @@ fn compare(commit: &str) -> BuildCheck {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn plugins_on_disk_outdated() -> bool {
-    super::plugin_install_dirs().iter().any(|dir| {
-        super::BUNDLED_PLUGINS.iter().any(|(file, _)| {
-            std::fs::read_to_string(dir.join(file))
-                .is_ok_and(|source| plugin_install::outdated(file, plugin_install::installed(&source).as_ref()))
-        })
+    let Some(dir) = super::plugin_install_dir() else {
+        return false;
+    };
+    super::BUNDLED_PLUGINS.iter().any(|(file, _)| {
+        std::fs::read_to_string(dir.join(file))
+            .is_ok_and(|source| plugin_install::outdated(file, plugin_install::installed(&source).as_ref()))
     })
 }
 

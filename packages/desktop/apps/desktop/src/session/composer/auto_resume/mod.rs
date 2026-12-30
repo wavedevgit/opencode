@@ -481,27 +481,13 @@ fn is_rpc_unavailable(status: u16, json_body: Option<&Value>, text: &str) -> boo
 
 #[cfg(not(target_arch = "wasm32"))]
 fn ensure_global_plugin_installed() -> Result<std::path::PathBuf, String> {
-    let config_dir = std::env::var_os("OPENCODE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|d| std::path::PathBuf::from(d).join("opencode"))
-        })
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .filter(|v| !v.is_empty())
-                .map(|h| std::path::PathBuf::from(h).join(".config").join("opencode"))
-        })
+    let plugins_dir = opencode_kit::plugin_install::global_plugins_dir()
         .ok_or_else(|| "Could not locate OpenCode global config directory.".to_owned())?;
-
-    let plugins_dir = config_dir.join("plugins");
     std::fs::create_dir_all(&plugins_dir)
         .map_err(|e| format!("Could not create plugins directory: {e}"))?;
     let dest = plugins_dir.join("opencode-auto-resume.ts");
     opencode_kit::plugin_install::write(&dest, EMBEDDED_PLUGIN_SOURCE)?;
+    opencode_kit::plugin_install::remove_legacy_duplicates(&["opencode-auto-resume.ts"]);
     Ok(dest)
 }
 

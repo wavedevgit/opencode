@@ -359,32 +359,19 @@ pub async fn rename_entry(srv: &Server, old_path: &str, new_path: &str) -> Resul
 pub async fn install_sftp_plugin(is_local: bool, srv: &Server) -> Result<(), String> {
     let source = crate::dialogs::enhancements::SFTP_PLUGIN_SOURCE;
     if is_local {
-        let Some(home) = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-        else {
-            return Err("Could not find your home folder.".to_owned());
-        };
-        let mut dirs = Vec::new();
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            dirs.push(std::path::PathBuf::from(xdg).join("opencode").join("plugins"));
-        } else {
-            dirs.push(home.join(".config").join("opencode").join("plugins"));
-        }
-        dirs.push(home.join(".opencode").join("plugins"));
-        for dir in dirs {
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-            let target = dir.join("opencode-sftp.ts");
-            opencode_kit::plugin_install::write(&target, source)?;
-        }
+        let dir = opencode_kit::plugin_install::global_plugins_dir()
+            .ok_or_else(|| "Could not find your home folder.".to_owned())?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        opencode_kit::plugin_install::write(&dir.join("opencode-sftp.ts"), source)?;
+        opencode_kit::plugin_install::remove_legacy_duplicates(&["opencode-sftp.ts"]);
         std::thread::sleep(Duration::from_millis(650));
         return Ok(());
     }
 
     let encoded = base64_encode(opencode_kit::plugin_install::stamped("opencode-sftp.ts", source).as_bytes());
     let script = format!(
-        "set -e; CFG=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mkdir -p \"$CFG\" \"$ALT\"; for D in \"$CFG\" \"$ALT\"; do if [ -f \"$D/opencode-sftp.js\" ]; then test ! -e \"$D/opencode-sftp.js.pre-typescript\"; fi; done; printf '%s' '{encoded}' | base64 -d | tee \"$CFG/opencode-sftp.ts.installing\" \"$ALT/opencode-sftp.ts.installing\" >/dev/null; for D in \"$CFG\" \"$ALT\"; do mv \"$D/opencode-sftp.ts.installing\" \"$D/opencode-sftp.ts\"; if [ -f \"$D/opencode-sftp.js\" ]; then mv \"$D/opencode-sftp.js\" \"$D/opencode-sftp.js.pre-typescript\"; fi; done"
+        "set -e; CFG=\"${{OPENCODE_CONFIG_DIR:-${{XDG_CONFIG_HOME:-$HOME/.config}}/opencode}}/plugins\"; ALT=\"$HOME/.opencode/plugins\"; mkdir -p \"$CFG\"; if [ -f \"$CFG/opencode-sftp.js\" ]; then test ! -e \"$CFG/opencode-sftp.js.pre-typescript\"; fi; printf '%s' '{encoded}' | base64 -d > \"$CFG/opencode-sftp.ts.installing\"; mv \"$CFG/opencode-sftp.ts.installing\" \"$CFG/opencode-sftp.ts\"; if [ -f \"$CFG/opencode-sftp.js\" ]; then mv \"$CFG/opencode-sftp.js\" \"$CFG/opencode-sftp.js.pre-typescript\"; fi; if [ \"$ALT\" != \"$CFG\" ]; then rm -f \"$ALT/opencode-sftp.ts\" \"$ALT/opencode-sftp.js\"; fi"
     );
     let body = json!({ "command": script, "timeout": 20_000 });
     let (status, json_body, text_body) = srv

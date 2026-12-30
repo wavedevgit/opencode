@@ -1,6 +1,8 @@
 //! Installs bundled TypeScript server plugins without loading their old JavaScript copies too.
 
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const STAMP: &str = "// OpenCode Enhanced plugin, commit ";
@@ -80,4 +82,63 @@ pub fn write(path: &Path, source: &str) -> Result<(), String> {
         })?;
     }
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Global OpenCode plugins directory matching `Global.config`:
+/// `$OPENCODE_CONFIG_DIR/plugins`, `$XDG_CONFIG_HOME/opencode/plugins`, or `~/.config/opencode/plugins`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn global_plugins_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("OPENCODE_CONFIG_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir).join("plugins"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("opencode").join("plugins"));
+    }
+    home_dir().map(|home| home.join(".config").join("opencode").join("plugins"))
+}
+
+/// Legacy `~/.opencode/plugins` directory, returned only when distinct from [`global_plugins_dir`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn legacy_plugins_dir() -> Option<PathBuf> {
+    let legacy = home_dir()?.join(".opencode").join("plugins");
+    if let Some(primary) = global_plugins_dir() {
+        let same = match (std::fs::canonicalize(&primary), std::fs::canonicalize(&legacy)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => primary == legacy,
+        };
+        if same {
+            return None;
+        }
+    }
+    Some(legacy)
+}
+
+/// Removes duplicate plugin copies from `~/.opencode/plugins` when the primary copy exists in
+/// [`global_plugins_dir`], so a user's only copy is never deleted.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn remove_legacy_duplicates(filenames: &[&str]) {
+    let (Some(primary), Some(legacy)) = (global_plugins_dir(), legacy_plugins_dir()) else {
+        return;
+    };
+    for filename in filenames {
+        if !primary.join(filename).is_file() {
+            continue;
+        }
+        let target = legacy.join(filename);
+        if target.is_file() {
+            let _ = std::fs::remove_file(target);
+        }
+        let legacy_js = legacy.join(format!("{}.js", filename.strip_suffix(".ts").unwrap_or(filename)));
+        if legacy_js.is_file() {
+            let _ = std::fs::remove_file(legacy_js);
+        }
+    }
 }

@@ -247,21 +247,10 @@ struct InstalledPluginRow {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn plugin_on_disk(files: &[&str]) -> bool {
-    let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
-    else {
+    let Some(dir) = opencode_kit::plugin_install::global_plugins_dir() else {
         return false;
     };
-    let mut dirs = Vec::new();
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        dirs.push(std::path::PathBuf::from(xdg).join("opencode").join("plugins"));
-    } else {
-        dirs.push(home.join(".config").join("opencode").join("plugins"));
-    }
-    dirs.push(home.join(".opencode").join("plugins"));
-
-    dirs.iter().any(|dir| files.iter().any(|name| dir.join(name).exists()))
+    files.iter().any(|name| dir.join(name).exists())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -433,7 +422,7 @@ fn server_plugins_card<H: SettingsHost + PopupHost + 'static>(srv: &ServerEnhanc
     }
 
     let subtitle = if srv.is_local {
-        "OpenCode Enhanced plugins installed to ~/.config/opencode/plugins/ and ~/.opencode/plugins/."
+        "OpenCode Enhanced plugins installed to ~/.config/opencode/plugins/."
     } else {
         "OpenCode Enhanced plugins on this remote server (installed via the server shell)."
     };
