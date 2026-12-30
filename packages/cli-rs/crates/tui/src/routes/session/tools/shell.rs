@@ -128,13 +128,18 @@ impl Shell {
         if !same {
             *self.0.printed.borrow_mut() = printed().map(Cow::into_owned);
         }
+        let background = status == Status::Completed
+            && (props.metadata.get("status").and_then(serde_json::Value::as_str) == Some("running")
+                || (props.part.executed == Some(true)
+                    && !props.metadata.contains_key("status")
+                    && (props.input.get("background").value() == Some(&serde_json::Value::Bool(true))
+                        || props.output().is_some_and(|out| out.trim() == "Running in background."))));
         let call = Call {
             shell,
             command: ShellInput(props.input).command().str().map(str::to_owned),
             workdir: format_path(cx, ShellInput(props.input).workdir().str()),
             status,
-            background: status == Status::Completed
-                && props.metadata.get("status").and_then(serde_json::Value::as_str) == Some("running"),
+            background,
             permission: props.permission,
             error: stopped.map(|(_, notice)| notice).or(props.error()).map(str::to_owned),
             width: content_width(cx),

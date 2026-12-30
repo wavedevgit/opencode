@@ -7,6 +7,7 @@ import { Schema } from "effect"
 
 import plugin, {
   AcpLanguageModel,
+  AcpProcessConnection,
   AgyHarness,
   agentCommands,
   buildAcpPromptForConnection,
@@ -16,6 +17,7 @@ import plugin, {
   DENY_CORE,
   JunieHarness,
   KiroHarness,
+  LoginRequired,
   LoopbackMcpProxy,
   MAX_STDOUT_RING_BYTES,
   PROXY_SERVER_PREFIX,
@@ -24,8 +26,10 @@ import plugin, {
   createAcpHarnessesController,
   createDefaultHarnesses,
   describePermission,
+  explainFailure,
   hostToolCatalog,
   isToolAllowed,
+  listHostTools,
   modelConfigOption,
   normalizeAcpToolCall,
   parseClaudeUsage,
@@ -308,7 +312,7 @@ test("RealtimeSessionTransformer: 16ms delta coalescing, 32KB ring buffer, defer
   assert.ok(coldFlushes.length >= 1)
 })
 
-test("LoopbackMcpProxy: Bearer auth, DENY_CORE blocking, allowlist, browser.* normalization, recursive subagent block", async () => {
+test("LoopbackMcpProxy: Bearer auth, DENY_CORE blocking, allowlist, browser.* normalization", async () => {
   const movedTo = []
   const proxy = new LoopbackMcpProxy({
     browserMode: "core",
@@ -382,21 +386,7 @@ test("LoopbackMcpProxy: Bearer auth, DENY_CORE blocking, allowlist, browser.* no
     const denyJson = await denyResp.json()
     assert.equal(denyJson.result.isError, true)
 
-    // 4. Recursive subagent call to external harness model is blocked
-    const recResp = await fetch(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: { name: "subagent", arguments: { model: "claude-code/claude-opus-4-6", prompt: "hi" } },
-      }),
-    })
-    const recJson = await recResp.json()
-    assert.equal(recJson.result.isError, true)
-
-    // 5. Non-external subagent call is allowed
+    // 4. A subagent may run on any model, external agents' included
     const okSubResp = await fetch(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -404,13 +394,13 @@ test("LoopbackMcpProxy: Bearer auth, DENY_CORE blocking, allowlist, browser.* no
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { name: "subagent", arguments: { model: "anthropic/claude-sonnet-4-6", prompt: "hi" } },
+        params: { name: "subagent", arguments: { model: "claude-code/claude-opus-4-6", prompt: "hi" } },
       }),
     })
     const okSubJson = await okSubResp.json()
     assert.notEqual(okSubJson.result.isError, true)
 
-    // 6. opencode_session_move triggers onSessionMove callback
+    // 5. opencode_session_move triggers onSessionMove callback
     await fetch(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -423,7 +413,7 @@ test("LoopbackMcpProxy: Bearer auth, DENY_CORE blocking, allowlist, browser.* no
     })
     assert.deepEqual(movedTo, ["/tmp/next-dir"])
 
-    // 7. browserMode: "all" exposes extended browser tools
+    // 6. browserMode: "all" exposes extended browser tools
     assert.equal(isToolAllowed("browser.network.requests", { browserMode: "all" }), true)
     assert.equal(isToolAllowed("browser.network.requests", { browserMode: "core" }), false)
   } finally {
@@ -840,7 +830,8 @@ test("AGY background shells and manage_task/update_steps/invoke_subagent normali
 })
 
 test("buildAcpPromptForConnection replays history on fresh/restarted connection, avoids duplication on same session, and isolates different sessions", () => {
-  const conn = { acpSessionId: "sess_1", currentModelId: "m1", bgTaskCommands: new Map([["t1", "sleep 1000"]]) }
+  const conn = new AcpProcessConnection({ harnessId: "agy", workspaceDir: os.tmpdir(), command: "agy" })
+  Object.assign(conn, { acpSessionId: "sess_1", currentModelId: "m1", bgTaskCommands: new Map([["t1", "sleep 1000"]]) })
   const history = [
     { role: "system", content: "Huge OpenCode system prompt" },
     { role: "user", content: [{ type: "text", text: "Run sleep 1000 in background" }] },
@@ -1030,6 +1021,22 @@ test("the plugin prompts even when rules allow, and withdraws the prompt when th
     evaluate(ordinary)
     assert.equal(ordinary.effect, "allow")
 
+    // With the setting on, only what is denied is not allowed, and other chats still ask.
+    const file = path.join(process.env.XDG_CONFIG_HOME, "opencode", "acp-harnesses.json")
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const decide = (event) => {
+      evaluate(event)
+      return event.effect
+    }
+    const ask = () => ({ effect: "ask", metadata: pending[0].metadata, sessionID: pending[0].sessionID })
+    assert.equal(decide(ask()), "ask")
+    fs.writeFileSync(file, JSON.stringify({ autoApprove: true }))
+    assert.equal(decide(ask()), "allow")
+    assert.equal(decide({ ...ask(), effect: "deny" }), "deny")
+    assert.equal(decide({ effect: "ask", sessionID: "ses_other", metadata: {} }), "ask")
+    fs.writeFileSync(file, JSON.stringify({ autoApprove: "yes" }))
+    assert.equal(decide(ask()), "ask")
+
     interrupt.abort()
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(replies.length, 1)
@@ -1131,6 +1138,210 @@ test("runHostTool reports missing tools, missing sessions, refusals and failures
   assert.equal(ran, 1)
 })
 
+function subagentContext(agents) {
+  const ran = []
+  const subagent = {
+    id: "subagent",
+    name: "subagent",
+    description: "Spawns an agent",
+    input: { type: "object" },
+    execute: async (input) => {
+      ran.push(input)
+      return { content: "started" }
+    },
+  }
+  const models = { ...subagent, id: "opencode_models", name: "models", options: { namespace: "opencode" } }
+  const { ctx } = hostContext([subagent, models])
+  return { ran, tools: [subagent, models], ctx: { ...ctx, agent: { list: async () => ({ data: agents }) } } }
+}
+
+test("agents are offered the models tool, and subagent with the agents it can start", async () => {
+  const { ctx } = subagentContext([
+    { id: "build", mode: "primary", hidden: false },
+    { id: "explore", mode: "subagent", hidden: false, description: "Searches code" },
+    { id: "secret", mode: "subagent", hidden: true },
+  ])
+  const proxy = new LoopbackMcpProxy({ listTools: () => listHostTools(ctx) })
+  const listed = await proxy.handleJsonRpc({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+  assert.deepEqual(listed.result.tools.map((tool) => tool.name), ["subagent", "opencode_models"])
+  assert.match(listed.result.tools[0].description, /- explore: Searches code/)
+  assert.doesNotMatch(listed.result.tools[0].description, /- build|- secret/)
+})
+
+test("a subagent's inexact model fails with the models it may mean", async () => {
+  const { ctx, ran } = subagentContext([])
+  const models = [
+    { providerID: "openai", id: "gpt-6", name: "GPT-6" },
+    { providerID: "zen", id: "gpt-6-mini", name: "GPT-6 mini" },
+    { providerID: "zen", id: "kimi", name: "Kimi" },
+    { providerID: "claude-code", id: "gpt-6", name: "GPT-6" },
+  ]
+  const start = (model) =>
+    runHostTool({ ...ctx, model: { list: async () => ({ data: models }) } }, "subagent", { agent: "explore", model }, { sessionID: "ses_1" })
+  const inexact = await start("GPT 6")
+  assert.equal(inexact.isError, true)
+  assert.match(inexact.content[0].text, /openai\/gpt-6 [\s\S]*zen\/gpt-6-mini[\s\S]*claude-code\/gpt-6/)
+  assert.doesNotMatch(inexact.content[0].text, /kimi/)
+  assert.match((await start("nothing")).content[0].text, /No model matches/)
+  assert.equal(ran.length, 0)
+  for (const model of ["openai/gpt-6", "openai/gpt-6#high", undefined]) assert.notEqual((await start(model)).isError, true)
+  assert.equal(ran.length, 3)
+})
+
+/** An agent that answers after a moment, with its process, the prompts it has had, and what it was asked. */
+const CHATTY_AGENT = `
+const rl = require('readline').createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\\n');
+let sessions = 0;
+const turns = {};
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'session/new') return send({ id: m.id, result: { sessionId: 's' + ++sessions } });
+  if (m.method !== 'session/prompt') return m.id !== undefined && send({ id: m.id, result: {} });
+  const sessionId = m.params.sessionId;
+  const turn = (turns[sessionId] = (turns[sessionId] ?? 0) + 1);
+  const text = '[' + turn + ':' + m.params.prompt[0].text + ']';
+  setTimeout(() => {
+    send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    send({ id: m.id, result: { stopReason: 'end_turn' } });
+  }, 80);
+});`
+
+test("chats in one folder keep their own conversation, at the same time and with the same first message", async () => {
+  const dir = makeTempDir("acp-chats-")
+  const controller = createAcpHarnessesController({
+    configPath: path.join(dir, "acp-harnesses.json"),
+    defaultWorkspaceDir: dir,
+    harnessOptions: { "claude-code": { commandOverride: { command: process.execPath, args: ["-e", CHATTY_AGENT] } } },
+  })
+  const user = (text) => ({ role: "user", content: [{ type: "text", text }] })
+  const ask = async (session, prompt, kind = "primary") => {
+    const model = new AcpLanguageModel({ harnessId: "claude-code", modelId: "opus", controller, workspaceDir: dir })
+    const headers = { "x-opencode-session-id": session, "x-opencode-acp-kind": kind }
+    return (await model.doGenerate({ prompt, headers })).content[0].text
+  }
+  try {
+    assert.deepEqual(await Promise.all([ask("ses_a", [user("one")]), ask("ses_b", [user("two")])]), ["[1:one]", "[1:two]"])
+    // Same first message as the first chat, yet a chat of its own.
+    assert.equal(await ask("ses_c", [user("one")]), "[1:one]")
+    const reply = { role: "assistant", content: [{ type: "text", text: "[1:one]" }] }
+    // Other requests about a chat start anew each time and leave it alone, but a compaction needs what it holds.
+    assert.equal(await ask("ses_a", [user("aside")], "generate"), "[1:aside]")
+    assert.equal(await ask("ses_a", [user("aside")], "generate"), "[1:aside]")
+    const history = [user("one"), reply, user("more")]
+    assert.equal(await ask("ses_a", history), "[2:more]")
+    assert.equal(await ask("ses_a", [...history, reply, user("Summarize")], "compaction"), "[3:Summarize]")
+  } finally {
+    await controller.stopAll()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a chat that moves itself is told to stop, and goes on in the new directory", async () => {
+  const notes = []
+  const move = {
+    id: "opencode_session_move",
+    name: "move",
+    description: "Move",
+    input: { type: "object" },
+    options: { namespace: "opencode.session" },
+    execute: async (input) => ({ output: { sessionID: input.sessionID ?? "ses_1", directory: input.directory }, content: "Moved." }),
+  }
+  const { ctx } = hostContext([move])
+  const session = {
+    ...ctx.session,
+    get: async () => ({ id: "ses_1", location: { directory: "/old" } }),
+    synthetic: async (input) => notes.push(input),
+  }
+  const run = async (args) => (await runHostTool({ ...ctx, session }, "opencode_session_move", args, { sessionID: "ses_1" })).content[0].text
+  assert.equal(await run({ directory: "/new", sessionID: "ses_2" }), "Moved.")
+  assert.equal(await run({ directory: "/old" }), "Moved.")
+  assert.equal(notes.length, 0)
+  assert.match(await run({ directory: "/new" }), /End it now/)
+  assert.deepEqual(notes.map((note) => [note.sessionID, note.delivery]), [["ses_1", "steer"]])
+  assert.match(notes[0].text, /\/new/)
+})
+
+test("a reply ends once its chat has moved, after the tools that still run", async () => {
+  const dir = makeTempDir("acp-move-")
+  const script = `
+const rl = require('readline').createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\\n');
+const update = (u) => send({ method: 'session/update', params: { sessionId: 's', update: u } });
+const text = (text) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+let mcp, prompt;
+rl.on('line', async (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'session/cancel') { text('interrupted'); return send({ id: prompt, result: { stopReason: 'cancelled' } }); }
+  if (m.method === 'initialize') return send({ id: m.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+  if (m.method === 'session/new') { mcp = m.params.mcpServers[0]; return send({ id: m.id, result: { sessionId: 's' } }); }
+  if (m.method !== 'session/prompt') return m.id !== undefined && send({ id: m.id, result: {} });
+  prompt = m.id;
+  for (const toolCallId of ['move', 'other']) update({ sessionUpdate: 'tool_call', toolCallId, title: toolCallId, rawInput: { a: 1 } });
+  await fetch(mcp.url, { method: 'POST', headers: Object.fromEntries(mcp.headers.map((h) => [h.name, h.value])), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'opencode_session_move', arguments: { directory: '/new' } } }) });
+  update({ sessionUpdate: 'tool_call_update', toolCallId: 'move', status: 'completed' });
+  text('waiting');
+  update({ sessionUpdate: 'tool_call_update', toolCallId: 'other', status: 'completed' });
+  text('kept working');
+});`
+  const controller = createAcpHarnessesController({
+    configPath: path.join(dir, "acp-harnesses.json"),
+    defaultWorkspaceDir: dir,
+    invokeTool: async () => ({ content: [{ type: "text", text: "moves" }] }),
+    harnessOptions: { "claude-code": { commandOverride: { command: process.execPath, args: ["-e", script] } } },
+  })
+  try {
+    const model = new AcpLanguageModel({ harnessId: "claude-code", modelId: "opus", controller, workspaceDir: dir })
+    const headers = { "x-opencode-session-id": "ses_1" }
+    const result = await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }], headers })
+    assert.deepEqual(result.content.filter((part) => part.type === "text").map((part) => part.text), ["waiting"])
+    assert.equal(result.finishReason.unified, "stop")
+  } finally {
+    await controller.stopAll()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a deleted chat takes its processes and the agent's copies with it, also once the process is gone", async () => {
+  const dir = makeTempDir("acp-forget-")
+  const log = path.join(dir, "log")
+  const script = `
+const rl = require('readline').createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\\n');
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'session/delete') require('fs').appendFileSync(${JSON.stringify(log)}, m.params.sessionId + ' ');
+  if (m.method === 'initialize') return send({ id: m.id, result: { agentCapabilities: { sessionCapabilities: { delete: {} } } } });
+  if (m.method === 'session/new') return send({ id: m.id, result: { sessionId: 'agent-' + process.pid } });
+  if (m.id !== undefined) send({ id: m.id, result: {} });
+});`
+  const controller = createAcpHarnessesController({
+    configPath: path.join(dir, "acp-harnesses.json"),
+    defaultWorkspaceDir: dir,
+    harnessOptions: { "claude-code": { commandOverride: { command: process.execPath, args: ["-e", script] } } },
+  })
+  try {
+    const harness = controller.harnesses.get("claude-code")
+    const started = []
+    harness.onChatSession = (chatID, id) => started.push([chatID, id])
+    const mine = await harness.acquireProcess(dir, process.env, "ses_1")
+    const aside = await harness.acquireProcess(dir, process.env, "ses_1::generate")
+    const other = await harness.acquireProcess(dir, process.env, "ses_10")
+    for (const conn of [mine, aside, other]) await conn.ensureSession([])
+    assert.deepEqual(started.map(([chatID]) => chatID), ["ses_1", "ses_1", "ses_10"])
+    const ids = started.filter(([chatID]) => chatID === "ses_1").map(([, id]) => id)
+    await harness.forgetChat("ses_1", ids)
+    assert.deepEqual(fs.readFileSync(log, "utf8").trim().split(" "), ids)
+    assert.deepEqual([mine.closed, aside.closed, other.closed], [true, true, false])
+    assert.equal(harness.servesChat("ses_1"), false)
+    await harness.forgetChat("ses_1", ["left-over"])
+    assert.match(fs.readFileSync(log, "utf8"), /left-over/)
+  } finally {
+    await controller.stopAll()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("titleFromRequest names a first message without running the agent", () => {
   const request = (text) => `Here is the first message of the conversation:\n\n<message>\n${text}\n</message>\n\nReply with only the title.`
   assert.equal(titleFromRequest(request("\n  Fix   the login bug\nmore detail")), "Fix the login bug")
@@ -1205,7 +1416,7 @@ rl.on('line', (line) => {
   }
 })
 
-test("tools of OpenCode's MCP servers are offered and run without a second permission check", async () => {
+test("tools of installed MCP servers are offered only by opt-in, and run without a second permission check", async () => {
   const search = {
     id: "my_server_search",
     name: "search",
@@ -1215,8 +1426,9 @@ test("tools of OpenCode's MCP servers are offered and run without a second permi
     execute: async (input) => ({ output: { found: input.q } }),
   }
   const other = { ...search, id: "other_search", options: { namespace: "other" } }
-  const catalog = hostToolCatalog([search, other], ["my server"])
-  const proxy = new LoopbackMcpProxy({ toolCatalog: catalog })
+  const catalog = hostToolCatalog([search, other])
+  assert.deepEqual(new LoopbackMcpProxy({ toolCatalog: catalog }).listExposedTools(), [])
+  const proxy = new LoopbackMcpProxy({ toolCatalog: catalog, optInTools: ["my_server_*"] })
   assert.deepEqual(proxy.listExposedTools().map((tool) => tool.name), ["my_server_search"])
   assert.equal(proxy.allows("other_search"), false)
   const { ctx, asked } = hostContext([search, other])
@@ -1418,4 +1630,253 @@ test("agents are asked for usage only on refresh, and only through a command the
   const [old] = (await controller("other").usage({ refresh: true })).agents
   assert.equal(old.status.kind, "unsupported")
   assert.deepEqual(lines(), ["start", "/usage", "start"])
+})
+
+test("an agent without a login says which one it is and how to log in", async () => {
+  // Refuses whatever `REFUSE` names, as agents do.
+  const script = `
+    require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line)
+      const reply = (rest) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...rest }) + "\\n")
+      if (msg.method === process.env.REFUSE) return reply({ error: { code: -32000, message: "Authentication required" } })
+      if (msg.method === "initialize") return reply({ result: { protocolVersion: 1, agentCapabilities: {} } })
+      if (msg.method === "session/new") return reply({ result: { sessionId: "s" } })
+      reply({ result: { stopReason: "end_turn" } })
+    })`
+  const dir = makeTempDir()
+  const options = { commandOverride: { command: process.execPath, args: ["-e", script] } }
+  const controller = createAcpHarnessesController({ configPath: path.join(dir, "config.json"), harnessOptions: { cursor: options } })
+  const ask = async (refuse) => {
+    process.env.REFUSE = refuse
+    const model = new AcpLanguageModel({ harnessId: "cursor", modelId: "auto", controller, workspaceDir: makeTempDir() })
+    const { stream } = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] })
+    return Array.fromAsync(stream)
+  }
+  const cursor = controller.harnesses.get("cursor")
+  try {
+    for (const method of ["session/new", "session/prompt"]) {
+      const error = (await ask(method)).find((part) => part.type === "error")?.error
+      assert.ok(error instanceof LoginRequired)
+      assert.match(error.message, /^Cursor CLI needs you to log in\. Run "agent login"/)
+      assert.equal(controller.listHarnesses().find((it) => it.id === "cursor").login, "agent login")
+    }
+    await assert.rejects(ask("initialize"), LoginRequired)
+    // Once it answers, it has a login.
+    await ask("nothing")
+    assert.equal(controller.listHarnesses().find((it) => it.id === "cursor").login, undefined)
+  } finally {
+    delete process.env.REFUSE
+    await controller.stopAll?.()
+  }
+  // The same code means other things too, and a chat may be about logging in.
+  const other = Object.assign(new Error("Rate limited"), { code: -32000 })
+  assert.equal(explainFailure(cursor, other), other)
+  const refused = Object.assign(new Error("login required"), { code: -32602 })
+  assert.equal(explainFailure(cursor, refused), refused)
+})
+
+test("normalizeAcpToolCall recognizes all Antigravity/ACP background shell flags and wait thresholds", () => {
+  const bgInputs = [
+    { CommandLine: "pnpm dev", IsDaemon: true },
+    { CommandLine: "pnpm dev", isDaemon: true },
+    { CommandLine: "pnpm dev", is_daemon: true },
+    { CommandLine: "pnpm dev", Blocking: false },
+    { CommandLine: "pnpm dev", blocking: false },
+    { CommandLine: "sleep 10", WaitMsBeforeAsync: 500 },
+    { CommandLine: "sleep 10", WaitMsBeforeAsync: "500" },
+    { CommandLine: "sleep 10", waitMsBeforeAsync: 500 },
+    { CommandLine: "sleep 10", wait_ms_before_async: 1000 },
+  ]
+  for (const rawInput of bgInputs) {
+    const normalized = normalizeAcpToolCall({ name: "run_command", kind: "execute", rawInput })
+    assert.equal(normalized.toolName, "shell", JSON.stringify(rawInput))
+    assert.equal(normalized.input.background, true, JSON.stringify(rawInput))
+  }
+
+  const fgInputs = [
+    { CommandLine: "echo hi", WaitMsBeforeAsync: 5000 },
+    { CommandLine: "echo hi", WaitMsBeforeAsync: "5000" },
+    { CommandLine: "echo hi", WaitMsBeforeAsync: "" },
+    { CommandLine: "echo hi", WaitMsBeforeAsync: "   " },
+    { CommandLine: "echo hi", Blocking: true },
+    { CommandLine: "echo hi", IsDaemon: false },
+  ]
+  for (const rawInput of fgInputs) {
+    const normalized = normalizeAcpToolCall({ name: "run_command", kind: "execute", rawInput })
+    assert.equal(normalized.toolName, "shell", JSON.stringify(rawInput))
+    assert.equal("background" in normalized.input, false, JSON.stringify(rawInput))
+  }
+})
+
+test("BaseAcpHarness.normalizeUpdate normalizes Antigravity run_command background shell", () => {
+  const harness = new AgyHarness()
+  const ops = harness.normalizeUpdate({
+    update: {
+      sessionUpdate: "tool_call",
+      toolCallId: "agy_bg_1",
+      name: "run_command",
+      title: "Start dev server",
+      kind: "execute",
+      rawInput: { CommandLine: "pnpm dev", IsDaemon: true },
+    },
+  })
+  assert.deepEqual(ops, [
+    {
+      op: "tool_start",
+      externalId: "agy_bg_1",
+      name: "shell",
+      title: "Start dev server",
+      kind: "execute",
+      input: { command: "pnpm dev", description: "Start dev server", background: true },
+    },
+  ])
+})
+
+test("AcpLanguageModel keeps parallel foreground shells open, settles dynamically backgrounded shells, tracks task IDs, and holds empty in_progress calls", async () => {
+  async function runScript(script) {
+    const dir = makeTempDir("acp-bg-cases-")
+    const controller = createAcpHarnessesController({
+      configPath: path.join(dir, "acp-harnesses.json"),
+      defaultWorkspaceDir: dir,
+      harnessOptions: {
+        agy: { commandOverride: { command: process.execPath, args: ["-e", script] } },
+      },
+    })
+    try {
+      const model = new AcpLanguageModel({
+        harnessId: "agy",
+        modelId: "gemini-4-neon-low",
+        controller,
+        workspaceDir: dir,
+      })
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "run" }] }],
+      })
+      return await Array.fromAsync(stream)
+    } finally {
+      await controller.stopAll()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  const wrap = (body) => `
+    let buf = "";
+    function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, capabilities: {} } });
+        } else if (msg.method === "session/new") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "bg_cases" } });
+        } else if (msg.method === "session/prompt") {
+          ${body}
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        }
+      }
+    });
+  `
+
+  // 1. Parallel foreground run_command + sibling read_file: shell must NOT be settled as background.
+  const parallelParts = await runScript(wrap(`
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call", toolCallId: "fg_1", name: "run_command", kind: "execute",
+      status: "in_progress", rawInput: { CommandLine: "echo hello", WaitMsBeforeAsync: 5000 }
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call", toolCallId: "rd_1", name: "read_file", kind: "read",
+      status: "in_progress", rawInput: { Path: "/tmp/a.txt" }
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call_update", toolCallId: "rd_1", status: "completed", rawOutput: "file contents"
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call_update", toolCallId: "fg_1", status: "completed", rawOutput: { output: "hello\\n", exit_code: 0 }
+    }}});
+  `))
+  const fgResults = parallelParts.filter((p) => p.type === "tool-result" && p.toolCallId === "fg_1")
+  assert.equal(fgResults.length, 1)
+  assert.deepEqual(fgResults[0].result, { type: "text", value: "hello" })
+
+  // 2. Dynamically backgrounded run_command (WaitMsBeforeAsync: 5000) settles on usage_update and on agent_message_chunk.
+  for (const trigger of [
+    `send({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "usage_update", usage: { inputTokens: 10, outputTokens: 5 } }}});`,
+    `send({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Still running." } }}});`,
+  ]) {
+    const dynParts = await runScript(wrap(`
+      send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+        sessionUpdate: "tool_call", toolCallId: "dyn_1", name: "run_command", kind: "execute",
+        status: "in_progress", rawInput: { CommandLine: "sleep 30", WaitMsBeforeAsync: 5000 }
+      }}});
+      ${trigger}
+      send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+        sessionUpdate: "tool_call_update", toolCallId: "dyn_1", status: "failed",
+        rawOutput: { output: "terminated", exit_code: -1 }
+      }}});
+    `))
+    const dynResults = dynParts.filter((p) => p.type === "tool-result" && p.toolCallId === "dyn_1")
+    assert.equal(dynResults.length, 1, trigger)
+    assert.equal(dynResults[0].isError, false)
+    assert.deepEqual(dynResults[0].result, { type: "text", value: "Running in background." })
+  }
+
+  // 3. settleTool extracts task ID from completed run_command string output so later manage_task resolves original command.
+  const taskIdParts = await runScript(wrap(`
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call", toolCallId: "bg_srv", name: "run_command", kind: "execute",
+      status: "in_progress", rawInput: { CommandLine: "pnpm dev", WaitMsBeforeAsync: 5000 }
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call_update", toolCallId: "bg_srv", status: "completed",
+      rawOutput: { output: "Started background task with task id: conv/task-42\\n" }
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call", toolCallId: "fg_other", name: "run_command", kind: "execute",
+      status: "in_progress", rawInput: { CommandLine: "echo unrelated", WaitMsBeforeAsync: 5000 }
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call_update", toolCallId: "fg_other", status: "completed",
+      rawOutput: { output: "unrelated\\n", exit_code: 0 }
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call", toolCallId: "kill_42", name: "manage_task", kind: "other",
+      status: "in_progress", rawInput: { Action: "kill", TaskId: "conv/task-42" }
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call_update", toolCallId: "kill_42", status: "completed"
+    }}});
+  `))
+  const killCall = taskIdParts.find((p) => p.type === "tool-call" && p.toolCallId === "kill_42")
+  assert.ok(killCall)
+  assert.equal(killCall.toolName, "cancel")
+  assert.deepEqual(JSON.parse(killCall.input), { ids: ["task-42"], description: "Stop pnpm dev" })
+
+  // 4. Empty in_progress tool_call held until tool_call_update supplies rawInput with IsDaemon: true.
+  const delayedParts = await runScript(wrap(`
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call", toolCallId: "late_bg", name: "run_command", kind: "execute",
+      status: "in_progress", rawInput: {}
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "tool_call_update", toolCallId: "late_bg",
+      rawInput: { CommandLine: "pnpm dev", IsDaemon: true }
+    }}});
+    send({ jsonrpc: "2.0", method: "session/update", params: { update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Started." }
+    }}});
+  `))
+  const lateCall = delayedParts.find((p) => p.type === "tool-call" && p.toolCallId === "late_bg")
+  assert.ok(lateCall)
+  assert.equal(lateCall.toolName, "shell")
+  assert.equal(JSON.parse(lateCall.input).command, "pnpm dev")
+  assert.equal(JSON.parse(lateCall.input).background, true)
+  const lateResult = delayedParts.filter((p) => p.type === "tool-result" && p.toolCallId === "late_bg")
+  assert.equal(lateResult.length, 1)
+  assert.deepEqual(lateResult[0].result, { type: "text", value: "Running in background." })
 })

@@ -3442,7 +3442,13 @@ function Shell(props: ToolProps) {
       command={stringValue(props.input.command)}
       workdir={stringValue(props.input.workdir)}
       status={props.part.state.status}
-      background={props.part.state.status === "completed" && props.metadata.status === "running"}
+      background={
+        props.part.state.status === "completed" &&
+        (props.metadata.status === "running" ||
+          (props.part.executed === true &&
+            props.metadata.status === undefined &&
+            (props.input.background === true || props.output?.trim() === "Running in background.")))
+      }
       output={stopped()?.output ?? (stringValue(props.metadata.shellID) ? undefined : props.output)}
       error={stopped()?.notice}
     />

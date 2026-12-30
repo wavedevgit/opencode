@@ -17,8 +17,7 @@ import { Schema } from "effect"
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3StreamPart, LanguageModelV3StreamResult, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
 
 type ToolPolicy = { desktopAttached?: boolean; browserMode?: string; optInTools?: string[] }
-/** `mcp` marks a tool of one of OpenCode's MCP servers, which external agents always get. */
-type ToolDefinition = { name: string; description?: string; inputSchema?: Record<string, unknown>; mcp?: boolean }
+type ToolDefinition = { name: string; description?: string; inputSchema?: Record<string, unknown> }
 /** The turn a tool call belongs to: whose session it acts on, and what interrupts it. */
 type ToolTurn = { sessionID?: string; signal?: AbortSignal }
 type InvokeTool = (name: string, args: Record<string, unknown>, turn: ToolTurn) => Promise<unknown>
@@ -30,6 +29,8 @@ type ProxyOptions = ToolPolicy & {
   token?: string
   toolCatalog?: ToolDefinition[]
   invokeTool?: InvokeTool
+  /** Reads the catalog anew each time the agent asks for it. */
+  listTools?: ListTools
   onSessionMove?: (directory: string) => void
 }
 type SessionOp = {
@@ -98,7 +99,7 @@ export type AgentReport = { windows: AgentUsageWindow[]; credits: AgentCredits |
 type AgentUsageStatus = { kind: "ready" } | { kind: "unsupported"; reason: string } | { kind: "error"; message: string }
 export type AgentUsage = AgentReport & { id: string; name: string; subscription: string; status: AgentUsageStatus; fetchedAtMs: number }
 type CommandResult = { code: number | null; stdout: string; stderr: string }
-type HarnessSpec = LaunchSpec & { id: string; name: string; subscription: string; fallbacks?: LaunchSpec[]; models?: ModelSpec[] }
+type HarnessSpec = LaunchSpec & { id: string; name: string; subscription: string; login: string; fallbacks?: LaunchSpec[]; models?: ModelSpec[] }
 type HarnessOptions = {
   spawnImpl?: Spawn
   resolveBin?: typeof resolveExecutableOnPath
@@ -107,7 +108,7 @@ type HarnessOptions = {
   commandOverride?: LaunchSpec
   harnessOptions?: Record<string, HarnessOptions>
 }
-type HarnessConfig = { enabled: Record<string, boolean>; browserMode: "core" | "all"; optInTools: string[] }
+type HarnessConfig = { enabled: Record<string, boolean>; browserMode: "core" | "all"; optInTools: string[]; autoApprove: boolean }
 type AgentPermissionRequest = {
   sessionID: string
   harnessId: string
@@ -165,6 +166,9 @@ export const PROXY_SERVER_PREFIX = "opencode_acp_proxy_"
 export const MAX_STDOUT_RING_BYTES = 32 * 1024
 export const DELTA_COALESCE_MS = 16
 export const COLD_FLUSH_MS = 750
+const DELETE_TIMEOUT_MS = 10_000
+/** How long a plugin instance without the deleted chat's process leaves the cleanup to one that has it. */
+const DELETE_GRACE_MS = 1_500
 export const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000
 export const DEFAULT_RPC_TIMEOUT_MS = 60 * 1000
 
@@ -190,7 +194,7 @@ export const DENY_CORE = new Set([
   "question",
 ])
 
-/** Default always-allowed OpenCode Desktop/session coordination tools. */
+/** The OpenCode tools agents are offered: to start subagents and choose their models, and to organise the desktop's sessions and worktrees. */
 export const DEFAULT_ALLOWED_TOOLS = new Set([
   "opencode_session_rename",
   "opencode_session_move",
@@ -198,6 +202,7 @@ export const DEFAULT_ALLOWED_TOOLS = new Set([
   "worktree_list",
   "worktree_remove",
   "subagent",
+  "opencode_models",
 ])
 
 /** Core browser tool subset when browserMode === "core" (avoids schema bloat). */
@@ -223,25 +228,6 @@ export function denormalizeBrowserToolName(name: unknown) {
     return s.replace(/__/g, ".")
   }
   return s
-}
-
-export function isExternalHarnessModel(modelRef: unknown): boolean {
-  if (!modelRef) return false
-  if (typeof modelRef === "object") {
-    const model = object(modelRef)
-    if (model["harness-is-external"] === true || model.harnessIsExternal === true) {
-      return true
-    }
-    const providerID = typeof model.providerID === "string" ? model.providerID : ""
-    if (EXTERNAL_HARNESS_IDS.includes(providerID)) return true
-    const id = typeof model.modelID === "string" ? model.modelID : typeof model.id === "string" ? model.id : ""
-    return isExternalHarnessModel(id)
-  }
-  if (typeof modelRef === "string") {
-    const lower = modelRef.trim().toLowerCase()
-    return EXTERNAL_HARNESS_IDS.some((prefix) => lower === prefix || lower.startsWith(`${prefix}/`))
-  }
-  return false
 }
 
 /**
@@ -747,6 +733,7 @@ export class LoopbackMcpProxy {
   toolCatalog: ToolDefinition[]
   turn: ToolTurn
   invokeTool: InvokeTool | null
+  listTools: ListTools | null
   onSessionMove: ((directory: string) => void) | null
   server: Server | null
   port: number
@@ -759,6 +746,7 @@ export class LoopbackMcpProxy {
     this.toolCatalog = Array.isArray(options.toolCatalog) ? options.toolCatalog : []
     this.turn = {}
     this.invokeTool = typeof options.invokeTool === "function" ? options.invokeTool : null
+    this.listTools = typeof options.listTools === "function" ? options.listTools : null
     this.onSessionMove = typeof options.onSessionMove === "function" ? options.onSessionMove : null
     this.server = null
     this.port = 0
@@ -769,7 +757,6 @@ export class LoopbackMcpProxy {
   }
 
   allows(name: unknown) {
-    if (this.toolCatalog.some((tool) => tool.mcp === true && tool.name === name)) return true
     return isToolAllowed(name, {
       browserMode: this.browserMode,
       desktopAttached: this.desktopAttached,
@@ -816,29 +803,14 @@ export class LoopbackMcpProxy {
       }
     }
 
-    // Block recursive delegation to external-harness models in `subagent`.
-    if (canonicalName === "subagent") {
-      const candidateModel = args?.model ?? args?.modelID ?? args?.modelId ?? args?.providerID
-      if (isExternalHarnessModel(candidateModel)) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: "Recursive subagent calls to external ACP harness models (harness-is-external: true) are blocked.",
-            },
-          ],
-        }
-      }
-    }
-
     const result = this.invokeTool
       ? await this.invokeTool(canonicalName, args, this.turn)
       : { isError: true, content: [{ type: "text", text: `Tool '${rawName}' is not available here.` }] }
 
-    // After a successful `opencode_session_move`, flag the harness process to rebind its `cwd` on the next turn.
+    // The agent's process stays in the old directory, so whoever runs the turn has to act on a move of its own chat.
     const moved = args?.directory ?? args?.cwd ?? args?.path
-    if (canonicalName === "opencode_session_move" && field(result, "isError") !== true && typeof moved === "string" && moved) {
+    const own = !args.sessionID || args.sessionID === this.turn.sessionID
+    if (canonicalName === "opencode_session_move" && own && field(result, "isError") !== true && typeof moved === "string" && moved) {
       this.onSessionMove?.(moved)
     }
 
@@ -866,6 +838,7 @@ export class LoopbackMcpProxy {
           },
         }
       case "tools/list":
+        if (this.listTools) this.toolCatalog = await this.listTools().catch(() => this.toolCatalog)
         return {
           jsonrpc: "2.0",
           id,
@@ -1003,10 +976,8 @@ export function hostToolName(tool: Pick<HostTool, "name" | "options">) {
 }
 
 /** Describes OpenCode's registered tools for the proxy, with the input schemas they are really checked against. */
-export function hostToolCatalog(tools: readonly HostTool[], mcpServers: readonly string[] = []): ToolDefinition[] {
-  const namespaces = new Set(mcpServers.map(mcpNamespace))
+export function hostToolCatalog(tools: readonly HostTool[]): ToolDefinition[] {
   return tools.map((tool) => ({
-    mcp: tool.options?.namespace !== undefined && namespaces.has(tool.options.namespace),
     name: hostToolName(tool),
     description: tool.description,
     inputSchema: hostInputSchema(tool.input),
@@ -1018,17 +989,53 @@ function mcpNamespace(server: string) {
   return server.replace(/[^a-zA-Z0-9_-]/g, "_")
 }
 
-const MCP_CONNECT_ATTEMPTS = 10
+const TOOL_LOAD_ATTEMPTS = 10
 
-/** The tools an agent can be offered. An agent reads the list once, so servers still connecting get a few seconds. */
-async function listHostTools(ctx: Pick<Plugin.Context, "tool" | "mcp">) {
+/**
+ * The tools an agent can be offered. An agent reads the list once, so OpenCode's own tools that are still loading get a
+ * few seconds.
+ */
+export async function listHostTools(ctx: Pick<Plugin.Context, "tool" | "agent">) {
   for (let attempt = 0; ; attempt++) {
-    const servers = (await ctx.mcp.list()).data
-    if (attempt >= MCP_CONNECT_ATTEMPTS || !servers.some((server) => server.status.status === "pending")) {
-      return hostToolCatalog(await ctx.tool.list(), servers.map((server) => server.name))
+    const tools = await ctx.tool.list()
+    const loading = ["subagent", "opencode_models"].some((name) => !tools.some((tool) => hostToolName(tool) === name))
+    if (attempt >= TOOL_LOAD_ATTEMPTS || !loading) {
+      const catalog = hostToolCatalog(tools)
+      const agents = await ctx.agent.list().then((result) => result.data, () => [])
+      return catalog.map((tool) =>
+        tool.name === "subagent" ? { ...tool, description: subagentDescription(tool.description, agents) } : tool,
+      )
     }
     await new Promise((resolve) => setTimeout(resolve, 400))
   }
+}
+
+type HostAgent = Awaited<ReturnType<Plugin.Context["agent"]["list"]>>["data"][number]
+
+/** What OpenCode's own models read in the tool's description, and what is different for an external agent. */
+function subagentDescription(description: string | undefined, agents: readonly HostAgent[]) {
+  return [
+    description,
+    "",
+    "You may choose a `model` yourself when another one suits the task better, or when the user asks for one. Look its exact ID up with the opencode_models tool, where any chat model listed can run a subagent. Leave `model` out to use this chat's own.",
+    "",
+    "Available subagents:",
+    ...agents
+      .filter((agent) => agent.mode !== "primary" && !agent.hidden)
+      .map((agent) => `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}`),
+  ].join("\n")
+}
+
+/** The models a name may mean, for a subagent's `model` that is no exact ID. */
+async function unknownModel(ctx: Pick<Plugin.Context, "model">, model: string) {
+  const id = model.split("#")[0]
+  const ids = (await ctx.model.list()).data.map((item) => ({ id: `${item.providerID}/${item.id}`, name: item.name }))
+  if (ids.some((item) => item.id === id)) return
+  const terms = id.toLowerCase().split(/[^a-z0-9.]+/).filter(Boolean)
+  const matches = ids
+    .filter((item) => terms.every((term) => `${item.id} ${item.name}`.toLowerCase().includes(term)))
+  if (matches.length === 0) return `No model matches "${model}". Ask the user for its exact name.`
+  return [`"${model}" is not an exact model ID. These match:`, ...matches.slice(0, 20).map((item) => `- ${item.id} (${item.name})`)].join("\n")
 }
 
 function hostInputSchema(schema: HostTool["input"]): Record<string, unknown> {
@@ -1069,16 +1076,36 @@ export function toMcpContent(result: HostToolResult) {
 }
 
 /** Tools that ask for permission themselves, about something more exact than the tool's name. So do MCP tools. */
-const SELF_ASKING_TOOLS = new Set(["subagent", "generate_image", "worktree_remove"])
+const SELF_ASKING_TOOLS = new Set([
+  "subagent",
+  "generate_image",
+  "worktree_remove",
+])
+
+/**
+ * Has a chat go on by itself once it has moved. OpenCode moves it between steps, and an external agent's whole reply is
+ * one step, so the reply has to end first. The note is queued behind the move, so it runs in the new directory.
+ */
+async function continueAfterMove(ctx: Pick<Plugin.Context, "session">, sessionID: string, directory: string) {
+  await ctx.session.synthetic({
+    sessionID,
+    delivery: "steer",
+    text: `This chat has moved, and you now work in ${directory}. Continue with what the user asked for, from where you left off. If the move was all they asked for, say in one sentence that it is done.`,
+  })
+  return `This chat moves to ${directory} as soon as this reply ends. End it now, without any more work: you are continued in ${directory} automatically.`
+}
 
 /** Runs one of OpenCode's registered tools for a session, as its own agent would. */
-export async function runHostTool(ctx: Pick<Plugin.Context, "tool" | "session" | "permission" | "mcp">, name: string, args: unknown, turn: ToolTurn) {
+export async function runHostTool(ctx: Pick<Plugin.Context, "tool" | "session" | "permission" | "mcp" | "model">, name: string, args: unknown, turn: ToolTurn) {
   const failed = (text: string) => ({ isError: true, content: [{ type: "text", text }] })
   const sessionID = turn.sessionID
   if (!sessionID) return failed(`Tool '${name}' needs an OpenCode session, and this request has none.`)
   const tool = (await ctx.tool.list()).find((item) => hostToolName(item) === name)
   if (!tool) return failed(`Tool '${name}' is not available in this OpenCode server.`)
   try {
+    const model = field(args, "model")
+    const unknown = name === "subagent" && typeof model === "string" && model ? await unknownModel(ctx, model) : undefined
+    if (unknown) return failed(unknown)
     const input = await decodeHostInput(tool.input, args)
     const session = await ctx.session.get({ sessionID })
     const message = (await ctx.session.context({ sessionID })).findLast((item) => item.type === "assistant")
@@ -1102,6 +1129,11 @@ export async function runHostTool(ctx: Pick<Plugin.Context, "tool" | "session" |
       progress: async () => {},
       tool: { call: () => { throw new Error("Nested tool calls are not available to external agents.") } },
     })
+    const destination = field(result.output, "directory")
+    if (name === "opencode_session_move" && typeof destination === "string") {
+      const own = field(result.output, "sessionID") === session.id && destination !== session.location.directory
+      if (own) return { content: [{ type: "text", text: await continueAfterMove(ctx, session.id, destination) }] }
+    }
     return { content: toMcpContent(result) }
   } catch (error) {
     return failed(error instanceof Error && error.message ? error.message : `Tool '${name}' failed or was declined.`)
@@ -1161,6 +1193,10 @@ export class AcpProcessConnection {
   initialized: boolean
   agentCapabilities: Record<string, unknown>
   acpSessionId: string | null
+  /** The OpenCode chat it serves, with what else it is for when that is not the chat itself. */
+  conversation = ""
+  /** Called with the ID of each session the agent starts. */
+  onSessionStarted?: (id: string) => void
   pendingRebindCwd: string | null
   mcpProxy: LoopbackMcpProxy | null
   lastUsedAt: number
@@ -1405,6 +1441,7 @@ export class AcpProcessConnection {
       cwd: this.workspaceDir,
       mcpServers,
     })
+    if (typeof res.sessionId === "string" && res.sessionId) this.onSessionStarted?.(res.sessionId)
     this.acpSessionId = typeof res.sessionId === "string" && res.sessionId ? res.sessionId : `acp_${crypto.randomBytes(6).toString("hex")}`
     const models = object(res.models)
     if (typeof models.currentModelId === "string") {
@@ -1456,6 +1493,16 @@ export class AcpProcessConnection {
     } catch {
       // Ignore write errors if already closed.
     }
+  }
+
+  /** Has the next prompt start a conversation of its own. */
+  resetConversation() {
+    this.acpSessionId = null
+    this.currentModelId = null
+    this.conversationFingerprint = null
+    this.syncedMessageCount = 0
+    this.bgTaskCommands.clear()
+    this.lastBgCommand = null
   }
 
   markRebindCwd(nextCwd) {
@@ -1683,15 +1730,53 @@ export function commandName(harnessId: string, name: string) {
   return `${harnessId === "claude-code" ? "claude" : harnessId}:${name}`
 }
 
+/** ACP's `auth_required`. Agents use the same code for other failures, so the text has to agree. */
+const AUTH_REQUIRED = -32000
+const LOGIN_REQUIRED = /authentication required|login required|not (?:logged|signed) in|(?:log|sign) ?in (?:to continue|required)|run \/?login/i
+
+/**
+ * An agent's CLI has no login. OpenCode types it as `provider.auth`, as it does a provider's 401: it knows the AI SDK's
+ * failed calls by these two symbols, which spares this file the dependency.
+ */
+export class LoginRequired extends Error {
+  readonly statusCode = 401
+  readonly url: string
+  readonly responseBody: string
+  readonly isRetryable = false
+
+  constructor(harness: BaseAcpHarness, cause: unknown) {
+    const message = `${harness.name} needs you to log in. Run "${harness.login}" in a terminal, then try again.`
+    super(message, { cause })
+    this.name = "AI_APICallError"
+    this.url = `acp://${harness.id}`
+    this.responseBody = JSON.stringify({ error: { message } })
+    Object.assign(this, { [Symbol.for("vercel.ai.error")]: true, [Symbol.for("vercel.ai.error.AI_APICallError")]: true })
+  }
+}
+
+/** `error` as it is, or as a missing login where the agent says that is what it is. */
+export function explainFailure(harness: BaseAcpHarness, error: unknown) {
+  if (error instanceof LoginRequired) return error
+  const said = `${error instanceof Error ? error.message : String(error)} ${JSON.stringify(field(error, "data")) ?? ""}`
+  const code = field(error, "code")
+  if (!LOGIN_REQUIRED.test(said) || (code !== undefined && code !== AUTH_REQUIRED)) return error
+  harness.loginRequired = true
+  return new LoginRequired(harness, error)
+}
+
 /**
  * Base class for all external ACP CLI harnesses.
- * Handles warm process pooling keyed by `(harnessId, workspaceDir)`, CLI detection,
+ * Handles warm process pooling keyed by `(harnessId, workspaceDir, conversation)`, CLI detection,
  * graceful shutdown, idle reaping, and default ACP `session/update` -> `SessionOp[]` normalization.
  */
 export class BaseAcpHarness {
   id: string
   name: string
   subscription: string
+  /** The command that logs its CLI in. */
+  login: string
+  /** It said so the last time it was asked for something. */
+  loginRequired = false
   command: string
   args: string[]
   fallbacks: LaunchSpec[]
@@ -1706,11 +1791,14 @@ export class BaseAcpHarness {
   onModelsUpdated?: (id: string, models: ModelSpec[]) => void
   commands: AgentCommand[] = []
   onCommandsUpdated?: () => void
+  /** Called with each session the agent starts for an OpenCode chat. */
+  onChatSession?: (chatID: string, sessionID: string) => void
 
   constructor(spec: HarnessSpec, options: HarnessOptions = {}) {
     this.id = spec.id
     this.name = spec.name
     this.subscription = spec.subscription
+    this.login = spec.login
     this.command = spec.command
     this.args = [...spec.args]
     this.fallbacks = Array.isArray(spec.fallbacks) ? spec.fallbacks : []
@@ -1721,13 +1809,14 @@ export class BaseAcpHarness {
     this.rpcTimeoutMs = options.rpcTimeoutMs || DEFAULT_RPC_TIMEOUT_MS
     this.commandOverride = options.commandOverride || null
 
-    /** Warm process pool keyed by `${harnessId}::${resolvedWorkspaceDir}`. */
+    /** Warm process pool keyed by {@link poolKey}. */
     this.pool = new Map()
     this.reapTimer = null
   }
 
-  poolKey(workspaceDir) {
-    return `${this.id}::${path.resolve(workspaceDir || process.cwd())}`
+  /** An agent process holds one conversation, so chats in the same directory each have their own. */
+  poolKey(workspaceDir, conversation = "") {
+    return `${this.id}::${path.resolve(workspaceDir || process.cwd())}::${conversation}`
   }
 
   resolveLaunchSpec(env = process.env) {
@@ -1789,6 +1878,7 @@ export class BaseAcpHarness {
       args: launch.args,
       commandLine: [launch.command, ...launch.args].join(" "),
       installed: launch.installed,
+      login: this.loginRequired ? this.login : undefined,
       resolvedCommand: launch.resolvedCommand,
       models: this.listVirtualModels(),
       activeProcesses: this.pool.size,
@@ -1814,9 +1904,9 @@ export class BaseAcpHarness {
     if (typeof this.reapTimer.unref === "function") this.reapTimer.unref()
   }
 
-  async acquireProcess(workspaceDir, env = process.env) {
+  async acquireProcess(workspaceDir, env = process.env, conversation = "") {
     const resolvedDir = path.resolve(workspaceDir || process.cwd())
-    const key = this.poolKey(resolvedDir)
+    const key = this.poolKey(resolvedDir, conversation)
     const existing = this.pool.get(key)
 
     if (existing && !existing.closed) {
@@ -1826,7 +1916,7 @@ export class BaseAcpHarness {
         const reboundDir = existing.pendingRebindCwd
         this.pool.delete(key)
         await existing.stop()
-        return this.acquireProcess(reboundDir, env)
+        return this.acquireProcess(reboundDir, env, conversation)
       }
       existing.lastUsedAt = Date.now()
       return existing
@@ -1840,9 +1930,43 @@ export class BaseAcpHarness {
     }
 
     const conn = this.connect(launch, resolvedDir, env)
+    conn.conversation = conversation
+    const chatID = conversation.split("::")[0]
+    if (chatID) conn.onSessionStarted = (id) => this.onChatSession?.(chatID, id)
     this.pool.set(key, conn)
     this.startReaper()
     return conn
+  }
+
+  servesChat(chatID: string) {
+    return [...this.pool.values()].some((conn) => conn.conversation.split("::")[0] === chatID)
+  }
+
+  /**
+   * Ends a deleted chat's processes, and has the agent delete its own copies of the chat, `sessionIDs`, where it can.
+   * Without a process left, one is started for that.
+   */
+  async forgetChat(chatID: string, sessionIDs: readonly string[], env = process.env) {
+    const live: AcpProcessConnection[] = []
+    for (const [key, conn] of this.pool.entries()) {
+      if (conn.conversation.split("::")[0] !== chatID) continue
+      this.pool.delete(key)
+      live.push(conn)
+    }
+    const open = live.filter((conn) => !conn.closed)
+    open.forEach((conn) => conn.cancel())
+    // Only one of them deletes, so another can't write to what is already gone.
+    await Promise.all(open.slice(1).map((conn) => conn.stop()))
+    const launch = this.resolveLaunchSpec(env)
+    const conn = open[0] ?? (sessionIDs.length > 0 && launch.installed ? this.connect(launch, os.homedir(), env) : undefined)
+    if (!conn) return
+    try {
+      const capabilities = await conn.ensureInitialized()
+      if (!field(capabilities, "sessionCapabilities", "delete")) return
+      for (const sessionId of sessionIDs) await conn.request("session/delete", { sessionId }, DELETE_TIMEOUT_MS)
+    } finally {
+      await conn.stop()
+    }
   }
 
   /** Learns the agent's models and commands from a process of its own, which is stopped once they are known. */
@@ -1860,7 +1984,10 @@ export class BaseAcpHarness {
         setTimeout(resolve, COMMANDS_WAIT_MS).unref()
       })
       await conn.ensureSession([])
+      this.loginRequired = false
       await commands
+    } catch (error) {
+      throw explainFailure(this, error)
     } finally {
       await conn.stop()
     }
@@ -1970,14 +2097,15 @@ export class BaseAcpHarness {
         return text ? [{ op: "reasoning_delta", text }] : []
       }
       case "tool_call": {
+        const normalized = normalizeAcpToolCall(update)
         return [
           {
             op: "tool_start",
             externalId: String(update.toolCallId || update.id || ""),
-            name: update.name || update.title || "tool",
+            name: normalized.toolName,
             title: update.title || update.name || "tool",
             kind: update.kind || "other",
-            input: update.rawInput ?? update.input ?? {},
+            input: normalized.input,
           },
         ]
       }
@@ -2100,6 +2228,7 @@ export class ClaudeCodeHarness extends BaseAcpHarness {
         id: "claude-code",
         name: "Claude Code",
         subscription: "Claude Pro / Max",
+        login: "claude auth login",
         command: "npx",
         args: ["-y", "@agentclientprotocol/claude-agent-acp"],
         fallbacks: [{ command: "claude-agent-acp", args: [] }],
@@ -2149,6 +2278,7 @@ export class AgyHarness extends BaseAcpHarness {
         id: "agy",
         name: "Antigravity (AGY)",
         subscription: "Google AI Pro / Antigravity",
+        login: "agy",
         command: "agy",
         args: ["acp"],
         fallbacks: [{ command: "antigravity-acp", args: [] }],
@@ -2177,6 +2307,7 @@ export class CursorHarness extends BaseAcpHarness {
         id: "cursor",
         name: "Cursor CLI",
         subscription: "Cursor Pro / Ultra / Teams",
+        login: "agent login",
         command: "agent",
         args: ["acp"],
         fallbacks: [],
@@ -2198,6 +2329,7 @@ export class KiroHarness extends BaseAcpHarness {
         id: "kiro",
         name: "AWS Kiro CLI",
         subscription: "AWS Kiro Pro / Pro+ / Power",
+        login: "kiro-cli login",
         command: "kiro-cli",
         args: ["acp"],
         fallbacks: [],
@@ -2228,6 +2360,7 @@ export class JunieHarness extends BaseAcpHarness {
         id: "junie",
         name: "JetBrains Junie",
         subscription: "JetBrains AI Pro / Ultimate",
+        login: "junie",
         command: "junie",
         args: ["--acp", "true"],
         fallbacks: [],
@@ -2269,6 +2402,7 @@ function defaultConfig(): HarnessConfig {
     },
     browserMode: "core",
     optInTools: [],
+    autoApprove: false,
   }
 }
 
@@ -2285,6 +2419,7 @@ function normalizeConfig(raw) {
   if (raw.browserMode === "core" || raw.browserMode === "all") {
     base.browserMode = raw.browserMode
   }
+  if (raw.autoApprove === true) base.autoApprove = true
   if (Array.isArray(raw.optInTools)) {
     base.optInTools = raw.optInTools.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim())
   }
@@ -2372,10 +2507,13 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
   }
 
   function setConfig(input: Record<string, unknown> = {}) {
+    // Another directory's instance may have saved since.
+    config = loadConfig()
     const merged = {
       enabled: { ...config.enabled, ...(input.enabled && typeof input.enabled === "object" ? input.enabled : {}) },
       browserMode: input.browserMode !== undefined ? input.browserMode : config.browserMode,
       optInTools: input.optInTools !== undefined ? input.optInTools : config.optInTools,
+      autoApprove: input.autoApprove !== undefined ? input.autoApprove : config.autoApprove,
     }
     if (typeof input.harnessId === "string" && typeof input.enabled === "boolean") {
       merged.enabled[input.harnessId] = input.enabled
@@ -2418,13 +2556,13 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
     const runId = `acp_run_${crypto.randomBytes(8).toString("hex")}`
     const sessionID = typeof input.sessionID === "string" && input.sessionID ? input.sessionID : `acp_sess_${crypto.randomBytes(6).toString("hex")}`
 
-    const conn = await harness.acquireProcess(workspaceDir, env)
+    const conn = await harness.acquireProcess(workspaceDir, env, typeof input.sessionID === "string" ? input.sessionID : "")
     const capabilities = await conn.ensureInitialized()
 
     let proxy = conn.mcpProxy
     if (!proxy || !proxy.server) {
       proxy = new LoopbackMcpProxy({
-        toolCatalog: await options.listTools?.(),
+        listTools: options.listTools,
         browserMode: config.browserMode,
         desktopAttached: input.desktopAttached !== false,
         optInTools: config.optInTools,
@@ -2507,7 +2645,8 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
         runState.status = "completed"
         return res
       })
-      .catch((err) => {
+      .catch((error) => {
+        const err = explainFailure(harness, error)
         runState.status = "error"
         runState.error = err instanceof Error ? err.message : String(err)
         runState.events.push({
@@ -2625,11 +2764,15 @@ export function createAcpHarnessesController(options: ControllerOptions = {}) {
     listTools: options.listTools,
     /** The next prompt each session's agent predicts. */
     suggestions: new Map<string, string>(),
+    /** The OpenCode sessions whose reply an agent is writing right now. */
+    turns: new Set<string>(),
     askPermission: options.askPermission,
     getStatus,
     listHarnesses,
     listModels,
     getConfig: () => ({ ok: true, config }),
+    /** Read anew each time, so turning it off counts at once in every directory's instance. */
+    autoApproves: () => loadConfig().autoApprove,
     setConfig,
     prompt,
     poll,
@@ -2733,10 +2876,7 @@ export function buildAcpPromptForConnection(messages, conn) {
 
   if (conn) {
     if (conn.conversationFingerprint && conn.conversationFingerprint !== fingerprint) {
-      conn.acpSessionId = null
-      conn.currentModelId = null
-      conn.bgTaskCommands?.clear?.()
-      conn.lastBgCommand = null
+      conn.resetConversation()
     }
     conn.conversationFingerprint = slash ? null : fingerprint
     conn.syncedMessageCount = slash ? 0 : nonSystem.length + 1
@@ -2800,8 +2940,15 @@ function shortAgyTaskId(taskId) {
 
 function isBackgroundRunCommand(rawIn) {
   if (!rawIn || typeof rawIn !== "object") return false
-  if (rawIn.background === true || rawIn.run_in_background === true || rawIn.IsDaemon === true) return true
-  if (typeof rawIn.WaitMsBeforeAsync === "number" && rawIn.WaitMsBeforeAsync <= 2000) return true
+  if (rawIn.background === true || rawIn.run_in_background === true) return true
+  if (rawIn.IsDaemon === true || rawIn.isDaemon === true || rawIn.is_daemon === true) return true
+  if (rawIn.Blocking === false || rawIn.blocking === false) return true
+  const rawWait = rawIn.WaitMsBeforeAsync ?? rawIn.waitMsBeforeAsync ?? rawIn.wait_ms_before_async
+  if (typeof rawWait === "number") return Number.isFinite(rawWait) && rawWait <= 2000
+  if (typeof rawWait === "string" && rawWait.trim() !== "") {
+    const parsed = Number(rawWait)
+    return Number.isFinite(parsed) && parsed <= 2000
+  }
   return false
 }
 
@@ -3237,6 +3384,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
       const { value, done } = await reader.read()
       if (done) break
       if (!value) continue
+      if (value.type === "error") throw value.error
       if (value.type === "text-delta") textBuf += value.delta || ""
       else if (value.type === "reasoning-delta") reasoningBuf += value.delta || ""
       else if (value.type === "finish") {
@@ -3260,19 +3408,25 @@ export class AcpLanguageModel implements LanguageModelV3 {
     }
 
     const workspaceDir = path.resolve(this.workspaceDir || process.cwd())
-    const conn = await harness.acquireProcess(workspaceDir, process.env)
-    const capabilities = await conn.ensureInitialized()
+    const kind = options.headers?.[KIND_HEADER] ?? "primary"
+    const chatID = options.headers?.[SESSION_HEADER] ?? ""
+    // A compaction sums up the chat, so it goes to the agent that has it. Other requests must not disturb the chat.
+    const inChat = kind === "primary" || kind === "compaction"
+    const conn = await harness.acquireProcess(workspaceDir, process.env, inChat ? chatID : `${chatID}::${kind}`)
+    if (!inChat) conn.resetConversation()
+    const capabilities = await conn.ensureInitialized().catch((error) => {
+      throw explainFailure(harness, error)
+    })
     const promptText = buildAcpPromptForConnection(options.prompt, conn)
 
     let proxy = conn.mcpProxy
     if (!proxy || !proxy.server) {
       proxy = new LoopbackMcpProxy({
-        toolCatalog: await this.controller.listTools?.(),
+        listTools: this.controller.listTools,
         browserMode: cfg.browserMode,
         desktopAttached: true,
         optInTools: Array.isArray(cfg.optInTools) ? cfg.optInTools : [],
         invokeTool: this.controller.invokeTool,
-        // No `onSessionMove`: a moved session continues in the new directory's own plugin instance and process.
       })
       await proxy.start()
       conn.mcpProxy = proxy
@@ -3284,10 +3438,11 @@ export class AcpLanguageModel implements LanguageModelV3 {
 
     const modelId = this.modelId
     // Titles and compactions carry the session too, but nobody is waiting on them to approve or use tools.
-    const primary = (options.headers?.[KIND_HEADER] ?? "primary") === "primary"
+    const primary = kind === "primary"
     const sessionID = primary ? options.headers?.[SESSION_HEADER] : undefined
     proxy.turn = { sessionID, signal: options.abortSignal }
     if (sessionID) {
+      this.controller.turns.add(sessionID)
       const suggestions = this.controller.suggestions
       suggestions.delete(sessionID)
       conn.onSuggestion = (text) => {
@@ -3296,6 +3451,12 @@ export class AcpLanguageModel implements LanguageModelV3 {
       }
     }
     let cancelled = false
+    // Once the chat moves, this reply ends, and the chat goes on in the new directory's own plugin instance and process.
+    let moving = false
+    let ended = false
+    proxy.onSessionMove = () => {
+      moving = true
+    }
     let fragmentSeq = 0
     let activeTextId: string | null = null
     let activeReasoningId: string | null = null
@@ -3340,11 +3501,12 @@ export class AcpLanguageModel implements LanguageModelV3 {
         // thought, message, or another tool call) without sending `status: "completed"` for the
         // shell call. Settle any still-open shell calls immediately so OpenCode clears
         // "Waiting for shell" instead of staying stuck on a backgrounded process.
-        const settleBackgroundedShells = (exceptToolCallId: string | null = null) => {
+        const settleBackgroundedShells = (exceptToolCallId: string | null = null, onlyMarkedBackground = false) => {
           // Only Antigravity goes quiet about a backgrounded shell. Others run tools in parallel and report each end.
           if (harness.id !== "agy") return
           for (const [id, tracked] of openTools.entries()) {
             if (id === exceptToolCallId || tracked.settled || tracked.toolName !== "shell") continue
+            if (onlyMarkedBackground && !tracked.isBackground) continue
             tracked.settled = true
             tracked.isBackground = true
             safeEnqueue({
@@ -3383,7 +3545,9 @@ export class AcpLanguageModel implements LanguageModelV3 {
           const merged = mergeToolUpdate(held?.update, update)
           clearTimeout(held?.timer)
           const { toolName, input } = normalizeAcpToolCall(merged)
-          const started = update.status === "in_progress" || field(update, "_meta", "claudeCode", "toolResponse") !== undefined
+          const started =
+            (merged.status === "in_progress" && hasToolInput(merged)) ||
+            field(update, "_meta", "claudeCode", "toolResponse") !== undefined
           if (started || (!held && hasToolInput(update))) {
             ensureToolCalled(toolCallId, merged)
             return
@@ -3406,7 +3570,9 @@ export class AcpLanguageModel implements LanguageModelV3 {
           announced.delete(toolCallId)
           const update = mergeToolUpdate(held?.update, latest)
           if (held) safeEnqueue({ type: "tool-input-end", id: toolCallId })
-          settleBackgroundedShells(toolCallId)
+          const rawName = String(update.name || "").trim().toLowerCase()
+          const isBgFollowUp = rawName === "manage_task" || rawName === "command_status" || rawName === "send_command_input"
+          settleBackgroundedShells(toolCallId, !isBgFollowUp)
           closeText()
           closeReasoning()
           const rawIn = object(update.rawInput || update.args || update.input)
@@ -3443,11 +3609,15 @@ export class AcpLanguageModel implements LanguageModelV3 {
           const result = isError
             ? (extractToolError(update) || "Tool execution failed")
             : formatAcpToolResult(tracked.toolName, update, tracked)
-          if (tracked.toolName === "shell" && typeof result?.output === "string") {
-            const m = /task id:\s*([^\s\n]+)/i.exec(result.output)
+          const outputText = !isError && typeof result === "string" ? result : ""
+          if (tracked.toolName === "shell" && outputText) {
+            const m = /task id:\s*([^\s\n]+)/i.exec(outputText)
             if (m && m[1] && typeof tracked.input?.command === "string") {
               conn.bgTaskCommands.set(m[1], tracked.input.command)
               conn.bgTaskCommands.set(shortAgyTaskId(m[1]), tracked.input.command)
+            }
+            if (/running as a background task|background task with task id:/i.test(outputText)) {
+              tracked.isBackground = true
             }
           }
           safeEnqueue({
@@ -3457,12 +3627,17 @@ export class AcpLanguageModel implements LanguageModelV3 {
             result: isError ? result : textResult(result),
             isError: Boolean(isError),
           })
+          // The agent would otherwise keep working in the old directory. Tools it runs in parallel may finish.
+          if (moving && !ended && [...openTools.values()].every((tool) => tool.settled)) {
+            ended = true
+            conn.cancel()
+          }
         }
 
         safeEnqueue({ type: "stream-start", warnings: [] })
 
         const onUpdate = (params) => {
-          if (cancelled) return
+          if (cancelled || ended) return
           const update = params?.update ?? params
           if (!update || typeof update !== "object") return
           const kind = update.sessionUpdate || update.type || ""
@@ -3544,6 +3719,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
             mcpServers: [mcpEntry],
           })
           .then((res) => {
+            harness.loginRequired = false
             if (res?.usage && typeof res.usage === "object") latestUsage = res.usage
             for (const [id, held] of [...announced]) ensureToolCalled(id, held.update)
             // Settle any tool calls that finished without a terminal tool_call_update.
@@ -3572,7 +3748,8 @@ export class AcpLanguageModel implements LanguageModelV3 {
             })
             if (!cancelled) streamCtrl.close()
           })
-          .catch((err) => {
+          .catch((error) => {
+            const err = explainFailure(harness, error)
             for (const [id, held] of [...announced]) ensureToolCalled(id, held.update)
             for (const [toolCallId, tracked] of openTools.entries()) {
               if (!tracked.settled) {
@@ -3588,9 +3765,14 @@ export class AcpLanguageModel implements LanguageModelV3 {
             }
             closeText()
             closeReasoning()
-            if (!cancelled) streamCtrl.error(err)
+            if (cancelled) return
+            // OpenCode types only an error that is part of the reply, not one that ends the stream.
+            if (!(err instanceof LoginRequired)) return streamCtrl.error(err)
+            safeEnqueue({ type: "error", error: err })
+            streamCtrl.close()
           })
           .finally(() => {
+            if (sessionID) this.controller.turns.delete(sessionID)
             conn.updateListeners.delete(onUpdate)
             if (options.abortSignal) {
               options.abortSignal.removeEventListener("abort", abortHandler)
@@ -3607,6 +3789,17 @@ export class AcpLanguageModel implements LanguageModelV3 {
   }
 }
 
+/**
+ * What each agent last said it has, by harness. OpenCode sets the plugin up anew for every directory and asking an agent
+ * takes seconds, in which a chat that just moved there would find its model gone. Kept outside this module, as OpenCode
+ * may load a copy of it for each directory.
+ */
+const discovered: Map<string, { models: ModelSpec[]; commands: AgentCommand[] }> = (() => {
+  const key = Symbol.for("opencode.acp-harnesses.discovered")
+  const shared = globalThis as { [key: symbol]: Map<string, { models: ModelSpec[]; commands: AgentCommand[] }> | undefined }
+  return (shared[key] ??= new Map())
+})()
+
 const ACP_AISDK_PACKAGE_NAME = "@opencode/acp-harnesses"
 const EXTERNAL_AGENT = "externalAgent"
 const EXTERNAL_REQUEST = "externalRequest"
@@ -3620,8 +3813,11 @@ export default {
     // OpenCode allows most actions by default. The external agent stopped to ask, so ask the user even then; a deny
     // rule still wins.
     const permissionHook = await ctx.permission?.hook("evaluate", (event) => {
-      if (event.metadata?.[EXTERNAL_AGENT] === undefined || event.effect !== "allow") return
-      event.effect = "ask"
+      const external = event.metadata?.[EXTERNAL_AGENT] !== undefined
+      if (event.effect === "deny" || (!external && !controller.turns.has(event.sessionID))) return
+      // The user may have every prompt answered, also those of the OpenCode tools that the agent calls.
+      if (controller.autoApproves()) event.effect = "allow"
+      else if (external) event.effect = "ask"
     })
     const askPermission: AskPermission = async (request, signal) => {
       const requestKey = crypto.randomUUID()
@@ -3667,13 +3863,57 @@ export default {
     }
 
     for (const harness of controller.harnesses.values()) {
+      const known = discovered.get(harness.id)
+      if (known) {
+        harness.models = known.models
+        harness.commands = known.commands
+      }
+      const remember = () => discovered.set(harness.id, { models: harness.models, commands: harness.commands })
       harness.onModelsUpdated = () => {
+        remember()
         void reloadProviders().catch(() => {})
       }
       harness.onCommandsUpdated = () => {
+        remember()
         void ctx.command?.reload().catch(() => {})
       }
     }
+
+    // Agents keep their own copy of a chat, which has to go with it. Each is noted, to be found after a restart too.
+    const copies = (harnessID: string, chatID: string) => `chat:${chatID}:${harnessID}`
+    let noting = Promise.resolve()
+    for (const harness of controller.harnesses.values()) {
+      harness.onChatSession = (chatID, id) => {
+        const key = copies(harness.id, chatID)
+        noting = noting
+          .then(async () => ctx.storage.set(key, [...array(await ctx.storage.get(key)).filter((known) => typeof known === "string"), id]))
+          .catch(() => {})
+      }
+    }
+    const forget = async (chatID: string) => {
+      await noting
+      await Promise.all(
+        [...controller.harnesses.values()].map(async (harness) => {
+          const key = copies(harness.id, chatID)
+          // Every directory's instance hears of a deletion, but only one has the chat's process, if any still does.
+          if (!harness.servesChat(chatID)) await new Promise((resolve) => setTimeout(resolve, DELETE_GRACE_MS + Math.random() * 500))
+          const ids = array(await ctx.storage.get(key)).filter((id): id is string => typeof id === "string")
+          if (ids.length === 0) return
+          await ctx.storage.remove(key)
+          await harness.forgetChat(chatID, ids)
+        }),
+      )
+    }
+    const deletions = new AbortController()
+    void (async () => {
+      for await (const event of ctx.event.subscribe({ types: ["session.deleted"], signal: deletions.signal })) {
+        // A reconnect of the stream comes through whatever the filter.
+        if (event.type !== "session.deleted") continue
+        void forget(event.data.sessionID).catch((error) => {
+          console.error(`An agent's copy of a deleted chat was not removed: ${error instanceof Error ? error.message : error}`)
+        })
+      }
+    })().catch(() => {})
 
     // Non-blocking background discovery: probe enabled locally-installed ACP binaries (skipping
     // `npx` cold downloads) via `initialize` + `session/new` so their live `availableModels`
@@ -3840,6 +4080,7 @@ export default {
     )
 
     return async () => {
+      deletions.abort()
       await controller.stopAll()
       if (aisdkHook && typeof aisdkHook.dispose === "function") {
         await aisdkHook.dispose()

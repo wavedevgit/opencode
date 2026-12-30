@@ -88,7 +88,7 @@ pub fn rule_bg(name: &str, background: bool) -> Rule {
 /// Call `name`'s rule (`toolRule`). A shell the agent started in the background reports back
 /// like a subagent, so it lays out as an event.
 pub fn rule_summary(name: &str, summary: &ToolSummary) -> Rule {
-    rule_bg(name, summary.input.input_background == Some(true))
+    rule_bg(name, summary.input.input_background == Some(true) || summary.meta_status() == Some("running"))
 }
 
 /// `session.tool.called` sets `time.ran` before permission is granted. The shell reports
