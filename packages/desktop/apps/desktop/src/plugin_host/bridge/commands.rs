@@ -705,6 +705,12 @@ pub struct SlashCommand {
     pub default_chord: Option<rune::Chord>,
 }
 
+/// Whether the app has a command `id` of its own, which stands in for a plugin's of the same id:
+/// it lists once and runs the app's (`usage.view`, which the bundled `usage` plugin has too).
+fn is_app_command(app: &App, id: &str) -> bool {
+    app.kernel.commands.get(id).is_some()
+}
+
 struct SlashCandidate {
     plugin_idx: usize,
     instance_id: u64,
@@ -721,7 +727,7 @@ pub fn slash_commands(app: &App) -> Vec<SlashCommand> {
         let contribs = p.half.contribs.borrow();
         for c in &contribs.commands {
             let Some(sl) = &c.spec.slash else { continue };
-            if c.spec.requires_session == Some(true) && !has_session { continue; }
+            if is_app_command(app, c.key) || c.spec.requires_session == Some(true) && !has_session { continue; }
             let enabled_fn = c.f("enabled");
             if enabled_fn.is_none() && c.spec.enabled == Some(false) && !dormant_bundled { continue; }
             candidates.push(SlashCandidate {
@@ -748,7 +754,7 @@ pub fn slash_commands(app: &App) -> Vec<SlashCommand> {
         let mut listed_ids: Option<std::collections::HashSet<&'static str>> = None;
         for c in loading {
             let Some(name) = c.slash else { continue };
-            if !offered(app, &c) { continue; }
+            if is_app_command(app, c.id) || !offered(app, &c) { continue; }
             if listed_ids.get_or_insert_with(|| {
                 let mut set = std::collections::HashSet::new();
                 for (_, p) in app.plugins.listed() { set.extend(p.half.contribs.borrow().commands.iter().map(|l| l.key)); }
@@ -768,7 +774,7 @@ pub fn slash_commands(app: &App) -> Vec<SlashCommand> {
 pub fn commands(app: &App, only_offered: bool) -> Vec<(Option<i64>, crate::commands::Command)> {
     all(app)
         .into_iter()
-        .filter(|c| !only_offered || offered(app, c))
+        .filter(|c| !is_app_command(app, c.id) && (!only_offered || offered(app, c)))
         .map(|c| {
             let slash_only = c.slash_only && c.keybind.is_none() && c.follows.is_none();
             (c.order, crate::commands::Command {

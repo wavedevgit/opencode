@@ -182,6 +182,9 @@ pub struct Window {
     /// Tabs the window opened with (a torn-out tab), and their drafts.
     #[cfg(not(target_arch = "wasm32"))]
     pub seed: Option<open::Seed>,
+    /// It opened with a tab from another window, which gets its tabs back once it closes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub popped_out: bool,
     /// How it starts its life: open, or a torn-out tab's window following the pointer.
     #[cfg(not(target_arch = "wasm32"))]
     pub life: life::Life,

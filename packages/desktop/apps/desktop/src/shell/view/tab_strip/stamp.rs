@@ -146,7 +146,7 @@ fn hash_rows_mutable(sessions: &[SessionInfo], rows_base_hash: u64, rows: &[usiz
     rows_base_hash.hash(&mut h);
     for &idx in rows {
         if let Some(i) = sessions.get(idx) {
-            (&*i.title, i.unread(), i.outcome_str()).hash(&mut h);
+            (&*i.title, i.unread(), i.outcome_str(), i.model.as_deref().map(|m| m.provider.as_str())).hash(&mut h);
         }
     }
     h.finish()

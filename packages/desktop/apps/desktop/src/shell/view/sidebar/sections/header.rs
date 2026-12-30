@@ -276,7 +276,7 @@ pub(super) fn header(s: &App, p: &Pal, section: &Section, tabs: &[usize], hidden
             let avatar = group.then(|| group_avatar(s, p, section, project));
             let (wash, ring) = target_tint(p, hd.direct, hd.member).unwrap_or((Color::TRANSPARENT, 0.0));
             let head = head.pl(section_head::PAD_START).pr(section_head::PAD_END).gap(section_head::GAP)
-                .children(avatar).child(label).children(section_head::folded_count(s, p, collapsed, count)).child(el().grow(1.0))
+                .children(avatar).child(label).children(group.then(|| section_head::fold_mark(p, collapsed))).children(section_head::folded_count(s, p, collapsed, count)).child(el().grow(1.0))
                 .child(end);
             wire_header_actions(head.fill(wash).box_shadow(Pal::ring_in(p.accent.alpha(ring))), &section.id)
         })

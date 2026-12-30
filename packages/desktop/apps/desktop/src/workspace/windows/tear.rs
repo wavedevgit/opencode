@@ -683,6 +683,49 @@ mod native {
             true
         }
 
+        /// This window is closing: its tabs go back to the main window used last, as the sidebar
+        /// only lists open tabs. A window with one tab counts as popped out, as what it opened
+        /// with isn't known after a restart. A window that never was keeps its tabs to reopen.
+        pub(crate) fn return_tabs(&mut self) {
+            let popped_out = self.window.popped_out || self.tabs.len() == 1;
+            if rune::quitting() || !popped_out || !self.persists() || self.window.is_aux() {
+                return;
+            }
+            // A preview that still follows the pointer never took the tab from its window.
+            if matches!(self.window.life, super::super::life::Life::Torn) {
+                return;
+            }
+            let Some(target) = recent_other_window(&self.window.id) else {
+                return;
+            };
+            for tab in std::mem::take(&mut *self.tabs) {
+                let draft = (self.draft_text(&tab.id), self.draft_parked(&tab.id), self.draft_mode(&tab.id));
+                let written = draft.0.as_deref().is_some_and(|text| !text.trim().is_empty()) || draft.1.is_some();
+                if written || !tab.is_draft() {
+                    target.app.update(move |a, tx| a.take_tab_back(tab, draft, written, tx));
+                }
+            }
+        }
+
+        /// [`Self::receive_tab_with_mode`], but what this window shows stays.
+        fn take_tab_back(
+            &mut self,
+            tab: Tab,
+            draft: (Option<String>, Option<crate::restore::Parked>, ComposerMode),
+            written: bool,
+            tx: &mut Tx,
+        ) {
+            if !written && self.tabs.iter().any(|t| t.uid_eq(tab.uid_str())) {
+                return;
+            }
+            let shown = self.current_tab();
+            self.receive_tab_with_mode(tab, draft, None, tx);
+            match shown {
+                Some(shown) => self.select_tab(&shown, tx),
+                None => self.go_home(tx),
+            }
+        }
+
         /// Sends `tab` to the window under the pointer, where it joins the strip, and drops it here.
         fn move_tab_to(&mut self, tab: Tab, target: Target, tx: &mut Tx) {
             self.leave_session_queue_edit(&tab.id);
@@ -989,6 +1032,7 @@ mod native {
     fn seeded(seed: Seed) -> Window {
         let mut w = Window::new(store::new_id(), false);
         w.seed = Some(seed);
+        w.popped_out = true;
         w
     }
 

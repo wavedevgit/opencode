@@ -5,7 +5,7 @@
 use opencode_i18n::t;
 use opencode_ui::palette::Pal;
 use opencode_ui::popup::PopupHost;
-use rune::{El, Tx};
+use rune::{El, Tx, col, text};
 
 use crate::host::SettingsHost;
 use crate::mode_card::{Sketch, card, group};
@@ -19,6 +19,24 @@ fn pick_mode(host: &mut dyn SettingsHost, mode: NavMode, tx: &mut Tx) {
 }
 
 pub(crate) const PREFERENCES: &[PreferenceRow] = &[];
+
+/// Tabs or the sidebar as Home asks it, the sidebar first. `picked` runs after either.
+pub fn choice<H: SettingsHost + 'static>(s: &H, p: &Pal, picked: fn(&mut H, &mut Tx)) -> El {
+    let mode_now = s.settings().new_navigation.mode;
+    [(NavMode::Sessions, "home-nav-sidebar", Sketch::List), (NavMode::Tabs, "home-nav-tabs", Sketch::Top)].into_iter().fold(
+        group("home-navigation-mode", t!("navigation.setting.mode.title")),
+        |r, (mode, key, sketch)| {
+            let card = card(p, key, mode.label(), sketch, mode == mode_now).on_press(move |s: &mut H, tx: &mut Tx| {
+                pick_mode(s, mode, tx);
+                picked(s, tx);
+            });
+            let hint = (mode == NavMode::Sessions).then(|| {
+                text(t!("dialog.provider.tag.recommended")).font(super::LINE.lh(16.0)).color(p.muted)
+            });
+            r.child(col().key(key).gap(6.0).items_center().child(card).children(hint))
+        },
+    )
+}
 
 /// Navigation rows at the top of Settings > Preferences.
 pub(crate) fn rows<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> Vec<(&'static str, El)> {

@@ -90,6 +90,28 @@ pub fn refresh_all(s: &mut App) {
     }
 }
 
+/// Tells that a coding agent's CLI has no login. It stays longer than a plain notice, to leave
+/// time to read the command.
+#[cfg(not(target_arch = "wasm32"))]
+fn ask_for_login(s: &mut App, title: String, next: String) {
+    let entry = crate::status_toast::Entry { next: Some(next), ..crate::status_toast::Entry::new(title, None, false) };
+    crate::status_toast::show(s, entry, Some(20.0));
+}
+
+/// A run failed. If that is as its agent has no login, says so in this window too: the system's
+/// notification is only for a window that isn't in front.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_failed(s: &mut App, session: &str, error: &Value) {
+    // How the plugin puts it (`LoginRequired`). A provider's own login has other words.
+    const ASKS: &str = " needs you to log in. ";
+    let asked = (error["type"] == "provider.auth").then(|| error["message"].as_str()?.split_once(ASKS)).flatten();
+    if let Some((agent, next)) = asked
+        && s.tabs.iter().any(|tab| !tab.is_draft() && tab.id == session)
+    {
+        ask_for_login(s, format!("{agent}{}", ASKS.trim_end_matches(". ")), next.to_owned());
+    }
+}
+
 pub fn refresh_one(s: &mut App, server_key: &ServerKey) {
     let generation = {
         let slot = s.kernel.slots.get_mut(&ACP_HARNESSES);
@@ -114,8 +136,14 @@ pub fn refresh_one(s: &mut App, server_key: &ServerKey) {
                 if let Some(entry) = slot.by_server.get_mut(&key)
                     && entry.generation == generation
                 {
-                    entry.state = next;
+                    let before = std::mem::replace(&mut entry.state, next);
+                    let told = |id: &str| before.harnesses.iter().any(|h| h.id == id && h.login.is_some());
+                    let new = entry.state.harnesses.iter().filter(|h| h.enabled && h.installed && !told(&h.id));
+                    let logins: Vec<_> = new.filter_map(|h| Some((h.name.clone(), h.login.clone()?))).collect();
                     slot.revision = slot.revision.wrapping_add(1);
+                    for (name, login) in logins {
+                        ask_for_login(s, format!("{name} needs you to log in"), format!("Run \"{login}\" in a terminal."));
+                    }
                     tx.instant();
                 }
             }));
@@ -153,7 +181,7 @@ pub fn set_enabled(s: &mut App, server_key: &ServerKey, harness_id: &str, enable
     {
         let _ = std::thread::Builder::new().name("acp-harnesses-save".to_owned()).spawn(move || {
             let payload = json!({ "harnessId": hid, "enabled": enabled });
-            let res = save_config(client.as_ref(), is_local, payload, Some((hid.as_str(), enabled)), None);
+            let res = save_config(client.as_ref(), is_local, payload, Some((hid.as_str(), enabled)), None, None);
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                 apply_save_result(s, &key, generation, res, tx);
             }));
@@ -186,7 +214,40 @@ pub fn set_browser_mode(s: &mut App, server_key: &ServerKey, mode: AcpBrowserMod
     {
         let _ = std::thread::Builder::new().name("acp-harnesses-browser".to_owned()).spawn(move || {
             let payload = json!({ "browserMode": mode.as_str() });
-            let res = save_config(client.as_ref(), is_local, payload, None, Some(mode));
+            let res = save_config(client.as_ref(), is_local, payload, None, Some(mode), None);
+            deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
+                apply_save_result(s, &key, generation, res, tx);
+            }));
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (client, is_local, key, deliver, generation);
+    }
+}
+
+pub fn set_auto_approve(s: &mut App, server_key: &ServerKey, allow: bool, tx: &mut Tx) {
+    let generation = {
+        let slot = s.kernel.slots.get_mut(&ACP_HARNESSES);
+        let entry = slot.by_server.entry(server_key.clone()).or_default();
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.state.saving = true;
+        entry.state.error = None;
+        entry.state.auto_approve = allow;
+        slot.revision = slot.revision.wrapping_add(1);
+        entry.generation
+    };
+    tx.instant();
+
+    let (client, is_local) = resolve_server(s, server_key).unwrap_or((None, false));
+    let key = server_key.clone();
+    let deliver = s.deliverer();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = std::thread::Builder::new().name("acp-harnesses-approve".to_owned()).spawn(move || {
+            let payload = json!({ "autoApprove": allow });
+            let res = save_config(client.as_ref(), is_local, payload, None, None, Some(allow));
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
                 apply_save_result(s, &key, generation, res, tx);
             }));
@@ -327,7 +388,8 @@ fn parse_status_value(data: &Value) -> Option<AcpHarnessesState> {
         let subscription = item.get("subscription").and_then(Value::as_str).unwrap_or("").to_owned();
         let installed = item.get("installed").and_then(Value::as_bool).unwrap_or(false);
         let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        harnesses.push(AcpHarnessEntry { id: id.to_owned(), name, subscription, installed, enabled });
+        let login = item.get("login").and_then(Value::as_str).map(str::to_owned);
+        harnesses.push(AcpHarnessEntry { id: id.to_owned(), name, subscription, installed, enabled, login });
     }
     let browser_mode = data
         .get("config")
@@ -335,7 +397,9 @@ fn parse_status_value(data: &Value) -> Option<AcpHarnessesState> {
         .and_then(Value::as_str)
         .map(AcpBrowserMode::from_str)
         .unwrap_or_default();
-    Some(AcpHarnessesState { loading: false, saving: false, browser_mode, harnesses, error: None })
+    let auto_approve =
+        data.get("config").and_then(|c| c.get("autoApprove")).and_then(Value::as_bool).unwrap_or(false);
+    Some(AcpHarnessesState { loading: false, saving: false, browser_mode, auto_approve, harnesses, error: None })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -362,6 +426,7 @@ fn fetch_status(client: Option<&Server>, is_local: bool) -> AcpHarnessesState {
         loading: false,
         saving: false,
         browser_mode: AcpBrowserMode::Core,
+        auto_approve: false,
         harnesses: default_harnesses(),
         error: Some(explain(client, failure)),
     }
@@ -374,6 +439,7 @@ fn save_config(
     payload: Value,
     toggle: Option<(&str, bool)>,
     browser_mode: Option<AcpBrowserMode>,
+    auto_approve: Option<bool>,
 ) -> Result<AcpHarnessesState, String> {
     let failure = match call(client, RPC_SET_CONFIG_PATH, &payload) {
         Ok(state) => return Ok(state),
@@ -381,7 +447,7 @@ fn save_config(
     };
 
     if is_local {
-        return save_local_fallback(toggle, browser_mode);
+        return save_local_fallback(toggle, browser_mode, auto_approve);
     }
 
     Err(explain(client, failure))
@@ -448,13 +514,15 @@ fn probe_local_fallback() -> AcpHarnessesState {
         }
     }
 
-    AcpHarnessesState { loading: false, saving: false, browser_mode, harnesses, error: None }
+    let auto_approve = cfg.get("autoApprove").and_then(Value::as_bool).unwrap_or(false);
+    AcpHarnessesState { loading: false, saving: false, browser_mode, auto_approve, harnesses, error: None }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn save_local_fallback(
     toggle: Option<(&str, bool)>,
     browser_mode: Option<AcpBrowserMode>,
+    auto_approve: Option<bool>,
 ) -> Result<AcpHarnessesState, String> {
     let path = local_config_path().ok_or_else(|| "Could not resolve home directory.".to_owned())?;
     let mut cfg: Value = std::fs::read_to_string(&path)
@@ -471,6 +539,9 @@ fn save_local_fallback(
     }
     if let Some(mode) = browser_mode {
         cfg["browserMode"] = Value::String(mode.as_str().to_owned());
+    }
+    if let Some(allow) = auto_approve {
+        cfg["autoApprove"] = Value::Bool(allow);
     }
 
     if let Some(parent) = path.parent() {

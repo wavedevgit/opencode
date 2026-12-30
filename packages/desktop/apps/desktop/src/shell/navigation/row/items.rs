@@ -7,6 +7,7 @@ use rune::{El, TextStyle};
 
 use super::super::view_model::{NavServer, SessionRow, Status};
 use crate::App;
+use rune_kit::shell::TabItemStatus;
 
 pub(super) const SUB_META: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
 
@@ -19,6 +20,17 @@ pub(super) fn status_mark(p: &Pal, st: Status) -> Option<El> {
         Status::Approval | Status::Question => Some(status_dot(p, Dot::Attention, DOT)),
         Status::Failed => Some(status_dot(p, Dot::Failed, DOT)),
         Status::Unread => Some(status_dot(p, Dot::Unread, DOT)),
+        Status::Idle => None,
+    }
+}
+
+/// `st` as side tabs and pinned rows know it, for the word they share with this list.
+pub(super) fn word_status(st: Status) -> Option<TabItemStatus> {
+    match st {
+        Status::Working => Some(TabItemStatus::Busy),
+        Status::Approval | Status::Question => Some(TabItemStatus::Attention),
+        Status::Failed => Some(TabItemStatus::Failed),
+        Status::Unread => Some(TabItemStatus::Unread),
         Status::Idle => None,
     }
 }

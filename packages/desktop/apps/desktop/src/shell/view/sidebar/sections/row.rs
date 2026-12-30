@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::preview::Look;
 use super::*;
 use crate::session_menu::Target;
-use crate::shell::navigation::row::{AgeBucket, Design, LINE_GAP, Shown, TWO_LINE_H, slot_age_el, slot_age_width};
+use crate::shell::navigation::row::{AgeBucket, Design, LINE_GAP, PAD_Y, Shown, TITLE_LANE_H, TWO_LINE_H, word_width, status_word, status_word_el};
 use crate::shell::navigation::row_actions::{ACTION_BTN, ACTION_GAP, ActionRow, action_bar, actions_clear, visible_action_count};
 use opencode_feature_settings::new_navigation::RowAction;
 use crate::tabs::sections::{self as sec, LIVE};
@@ -209,13 +209,14 @@ fn project_label<'a>(project: Option<&'a model::Project>, dir: &'a str) -> &'a s
 }
 
 /// What Show on row puts on a session tab's second line, in Recent's design for the row
-/// (`navigation/row/design.rs`): a draft's stays `Plain`, one line.
+/// (`navigation/row/design.rs`): a draft's is `Draft`, one line.
 #[derive(Hash)]
 struct Line2<'a> {
     design: Design,
     project: &'a str,
     server: Option<String>,
     age: Option<AgeBucket>,
+    harness: Option<crate::icons::Agent>,
 }
 
 struct TabMeta<'a> {
@@ -262,7 +263,7 @@ fn tab_meta<'a>(
     let has_draft = !draft && super::super::pins::session_has_draft(s, &t.server, &t.id, active);
     let heard = if draft { None } else { s.session_browser_heard(&t.server, &t.id) };
     let shortcut = nav_order.iter().take(9).position(|u| u == uid).map(|i| i + 1);
-    let design = if draft { Design::Plain } else { Design::of(shown, grouped, false) };
+    let design = if draft { Design::Draft } else { Design::of(shown, grouped, false) };
     let wants_act = !draft && look != Look::Still && !actions.is_empty();
     let activity = if design.shows_time() || wants_act {
         session_facts(s, &t.server, &t.id).map_or(0, |(activity, _)| activity)
@@ -274,6 +275,7 @@ fn tab_meta<'a>(
         project: if design.shows_project() { project_label(face.project, face.dir) } else { "" },
         server: design.shows_server().then(|| crate::servers::registry::label_of(s, &t.server)),
         age: now_minute_ms.filter(|_| design.shows_time()).map(|now| AgeBucket::of(now, activity)),
+        harness: if draft { None } else { crate::icons::harness_of(s, &t.server, &t.id) },
     };
     let act = wants_act.then(|| {
         let row = ActionRow {
@@ -395,16 +397,12 @@ fn build_pill(
     let status = row_status(m).map(|st| status_mark(p, st));
     let has_status = status.is_some();
     let is_editing = editing.is_some();
+    let word = row_status(m).filter(|_| !is_editing && drag_count.is_none()).and_then(|st| status_word(p, st));
     let has_close = !is_editing && look != Look::Still && drag_count.is_none();
-    // Time alone on row: with no status (or draft, or muted bell) the age takes the end slot,
-    // right-aligned to its end and as wide as it reads, handing it to the ✕ under the pointer.
     let meta = if m.active || m.picked { p.muted } else { p.faint };
     let age = m.line2.age.map(AgeBucket::format);
-    let slot_age = if is_editing || drag_count.is_some() { None } else { m.line2.design.slot_age(age.as_deref(), has_status || m.has_draft || m.muted) };
-    // The age ends where a 16 pt status icon centred in the slot would, as on Recent's rows.
-    let age_inset = (SLOT - 16.0) * 0.5;
-    let mark_w = slot_age.map_or(SLOT, |a| slot_age_width(a).max(16.0) + age_inset);
-    let tail_extra = if hover_none && has_close && (has_status || slot_age.is_some()) { mark_w + SLOT_GAP } else { 0.0 };
+    let mark_w = SLOT + word.map_or(0.0, |(word, _)| word_width(word));
+    let tail_extra = if hover_none && has_close && has_status { mark_w + SLOT_GAP } else { 0.0 };
     // `end_clear` keeps the title off the ✕; `mark_clear` off whatever the slot shows at rest.
     let end_clear = END_CLEAR + tail_extra;
     let mark_clear = end_clear.max(SLOT_END + mark_w);
@@ -412,7 +410,7 @@ fn build_pill(
     // With no status the draft takes the end slot, as Recent's rows do (#72857), handing it to
     // the ✕ under the pointer; beside a status, or with the ✕ always shown, it sits before the slot.
     let draft_in_slot = show_draft && !has_status && !hover_none && look != Look::Still;
-    let has_mark = has_status || draft_in_slot || slot_age.is_some();
+    let has_mark = has_status || draft_in_slot;
     let show_draft = show_draft && !draft_in_slot;
     let highlighted = m.active || m.picked;
     let font = super::super::section_head::row_font(p, highlighted);
@@ -504,7 +502,9 @@ fn build_pill(
         }
     };
     let cut = |e: El| e.transition(rune::Transition::none()).motion_intent(rune::MotionIntent::CUT);
-    let tail_box = || el().key("tail").pin(None, Some((super::ROW_H - SLOT) * 0.5), Some(SLOT_END), None).size(SLOT, SLOT);
+    // What is pinned to the first line is centred on it.
+    let lane_h = if m.line2.design.two_line() { TITLE_LANE_H } else { super::ROW_H };
+    let tail_box = || el().key("tail").pin(None, Some((lane_h - SLOT) * 0.5), Some(SLOT_END), None).size(SLOT, SLOT);
     let tail = (!is_editing).then(|| match drag_count {
         Some(n) => Some(cut(row().key("drag-count").pin(None, Some(5.0), Some(SLOT_END), None).h(18.0).min_w(18.0).px(5.0)
             .center().radius(9.0).fill(p.bg_accent).a11y_hidden().child(text(n.to_string()).font(BADGE_FONT).color(Color::WHITE)))),
@@ -527,7 +527,7 @@ fn build_pill(
                 (true, Some(st)) => Some(cut(
                     side_by_side_slot("tail", st, close.instant_changes()).pin(
                         None,
-                        Some((super::ROW_H - SLOT) * 0.5),
+                        Some((lane_h - SLOT) * 0.5),
                         Some(SLOT_END),
                         None,
                     ),
@@ -564,13 +564,13 @@ fn build_pill(
     let draft_badge = show_draft.then(|| give_way(el().key("draft-badge").size(16.0, 16.0).center().mr(if look == Look::Still && !has_status { 0.0 } else { 18.0 + tail_extra }).child(super::super::pins::draft_mark(p))));
     // Show on row's second line, under the title, as on Recent's rows.
     let design = m.line2.design;
-    let line2 = design.second_line(p, m.line2.project, m.line2.server.as_deref(), age.as_deref(), meta);
+    let line2 = design.second_line(p, m.line2.project, m.line2.server.as_deref(), age.as_deref(), m.line2.harness, meta);
     let two = line2.is_some();
     let row_h = if two { TWO_LINE_H } else { super::ROW_H };
     let pill = row().w_full().h(row_h).px(8.0).gap(8.0);
-    // A two-line row hangs its avatar and slot from the first line, which centres where a
-    // one-line row's does (14 pt down), so the slot and actions keep their place.
-    let pill = if two { pill.items_start().pt(6.0) } else { pill.center_y() };
+    // A two-line row hangs its avatar and slot from the first line, which the
+    // slot and actions are centred on too (`lane_h`).
+    let pill = if two { pill.items_start().pt(PAD_Y) } else { pill.center_y() };
     let pill = pill
         .radius(6.0)
         .fill(if look == Look::Live { Color::TRANSPARENT } else { p.bg_deep })
@@ -584,13 +584,13 @@ fn build_pill(
         pill.child(title).children(speaker).children(draft_badge)
     };
     let acts = acts.map(|(bar, _)| {
-        let bar = bar.pin(None, Some((super::ROW_H - ACTION_BTN) * 0.5), Some(acts_end), None);
+        let bar = bar.pin(None, Some((lane_h - ACTION_BTN) * 0.5), Some(acts_end), None);
         if always_acts { bar } else { look.swap(bar, 0.0, 1.0) }
     });
-    // The age sits where the status would, or before the ✕ while it always shows.
-    let slot_age = slot_age.map(|a| {
-        let end = age_inset + if tail_extra > 0.0 { SLOT_END + SLOT + SLOT_GAP } else { SLOT_END };
-        let a = cut(slot_age_el(a, 16.0, meta).h(SLOT).pin(None, Some((super::ROW_H - SLOT) * 0.5), Some(end), None));
+    // A status's word sits before its mark, or before the ✕ while that always shows.
+    let word = word.map(|w| {
+        let end = SLOT + if tail_extra > 0.0 { SLOT_END + SLOT + SLOT_GAP } else { SLOT_END };
+        let a = cut(status_word_el(w).h(SLOT).pin(None, Some((lane_h - SLOT) * 0.5), Some(end), None));
         // Wider than the slot, it gives way to actions that always show, which start past the ✕.
         match () {
             _ if tail_extra > 0.0 || !has_close => a,
@@ -598,7 +598,7 @@ fn build_pill(
             _ => look.swap(a, 1.0, 0.0),
         }
     });
-    let mut pill = pill.children(slot_age);
+    let mut pill = pill.children(word);
     pill = if lifted {
         pill.motion(super::GLIDE).elevate(p.floating)
     } else {
@@ -639,7 +639,7 @@ pub(super) fn preview_tab(
     });
     let mut wrap = el().w_full().h(row_h).children(stacked).child(built.pill.key("pill").children(built.tail).children(built.acts));
     if meta.muted {
-        wrap = super::super::pins::marked_slot(wrap, muted_bell(p, two, super::ROW_H), meta.raw_mark);
+        wrap = super::super::pins::marked_slot(wrap, muted_bell(p, two, if two { TITLE_LANE_H } else { super::ROW_H }), meta.raw_mark);
     }
     wrap
 }
@@ -726,7 +726,7 @@ fn build_tab_row(
             sec::on_band_focus(s, &uid, &anchor, focused, tx);
         });
     if m.muted {
-        slot = super::super::pins::marked_slot(slot, muted_bell(p, row_h > super::ROW_H, super::REACH + super::ROW_H), m.raw_mark);
+        slot = super::super::pins::marked_slot(slot, muted_bell(p, row_h > super::ROW_H, super::REACH + if row_h > super::ROW_H { TITLE_LANE_H } else { super::ROW_H }), m.raw_mark);
     }
     slot = if place.over { slot.raise() } else { slot };
     if hidden_by_preview {

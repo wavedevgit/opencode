@@ -248,6 +248,9 @@ impl SettingsHost for App {
     ) {
         crate::dialogs::enhancements::acp_harnesses::set_browser_mode(self, server, mode, tx);
     }
+    fn set_acp_auto_approve(&mut self, server: &ServerKey, allow: bool, tx: &mut Tx) {
+        crate::dialogs::enhancements::acp_harnesses::set_auto_approve(self, server, allow, tx);
+    }
     fn usage_snapshot(&self, server: &ServerKey) -> pages::usage::UsageSnapshot {
         crate::dialogs::usage::snapshot(self, server)
     }

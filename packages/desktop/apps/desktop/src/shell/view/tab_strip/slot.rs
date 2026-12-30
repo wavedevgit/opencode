@@ -393,6 +393,7 @@ pub(super) fn item<'a>(
     });
     // The routed session's, Settings open over it or not: Interface layout switches there.
     let active = meta.routed;
+    let agent = if draft { None } else { crate::icons::agent_of(s, &t.server, &t.id) };
     let heard = if draft { None } else { s.session_browser_heard(&t.server, &t.id) };
     let has_draft = meta.has_draft && !editing;
     let slot_pal = *p;
@@ -439,7 +440,7 @@ pub(super) fn item<'a>(
                 slot_breaks,
             ),
             (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id),
-            (draft, hide_avatar, shortcut, show_hints, project_key, fallback_name),
+            (draft, hide_avatar, shortcut, show_hints, project_key, fallback_name, agent),
             (switching, spring.map(|sp| (sp.duration.to_bits(), sp.bounce.to_bits()))),
             (sel_on, sel_mod, ctx.sel_active, ctx.can_tear, ctx.touch_controls, ctx.hover_none),
             label_overlay.as_ref().map(|(lbl, _, _, _, active_pill, max_w)| (lbl.as_str(), *active_pill, max_w.to_bits())),
@@ -452,7 +453,7 @@ pub(super) fn item<'a>(
             ctx.pal_key,
             ctx.icons_ver,
             ctx.scale_bits,
-            (draft, hide_avatar, draft && is_active, shortcut, show_hints),
+            (draft, hide_avatar, draft && is_active, shortcut, show_hints, agent),
             project_key,
             fallback_name,
             heard,
@@ -467,7 +468,7 @@ pub(super) fn item<'a>(
                     (false, true) if !(show_hints && shortcut.is_some()) => el().size(16.0, 16.0),
                     (false, _) => {
                         let name = face.project.map_or_else(|| opencode_kit::path::basename(face.dir), |pr| pr.name.as_str());
-                        crate::icons::tab_badge(s, p, face.project, name, shortcut, show_hints)
+                        crate::icons::with_agent(p, crate::icons::tab_badge(s, p, face.project, name, shortcut, show_hints), agent)
                     }
                 };
                 // While you hear one of its pages, the speaker takes the avatar's 16 pt place inside

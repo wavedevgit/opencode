@@ -1,7 +1,8 @@
 //! Settings › Enhancements › External coding agents (ACP Harnesses) card.
 //!
 //! Displays the 5 supported external coding agent CLIs per connected OpenCode server with
-//! detected installation status, subscription label, enable/disable toggle, and browser access mode.
+//! detected installation status, subscription label, enable/disable toggle, browser access mode, and
+//! whether permission prompts are allowed without asking.
 
 use opencode_ui::palette::{Pal, kit};
 use opencode_ui::widgets;
@@ -46,6 +47,8 @@ pub struct AcpHarnessEntry {
     pub subscription: String,
     pub installed: bool,
     pub enabled: bool,
+    /// The command that logs its CLI in, if that said it has no login.
+    pub login: Option<String>,
 }
 
 /// Per-server external coding agents status and configuration.
@@ -54,6 +57,8 @@ pub struct AcpHarnessesState {
     pub loading: bool,
     pub saving: bool,
     pub browser_mode: AcpBrowserMode,
+    /// Whether every permission prompt of an agent is answered with "allow".
+    pub auto_approve: bool,
     pub harnesses: Vec<AcpHarnessEntry>,
     pub error: Option<String>,
 }
@@ -64,6 +69,7 @@ impl Default for AcpHarnessesState {
             loading: false,
             saving: false,
             browser_mode: AcpBrowserMode::Core,
+            auto_approve: false,
             harnesses: default_harnesses(),
             error: None,
         }
@@ -79,6 +85,7 @@ pub fn default_harnesses() -> Vec<AcpHarnessEntry> {
             subscription: "Claude Pro / Max".to_owned(),
             installed: false,
             enabled: true,
+            login: None,
         },
         AcpHarnessEntry {
             id: "agy".to_owned(),
@@ -86,6 +93,7 @@ pub fn default_harnesses() -> Vec<AcpHarnessEntry> {
             subscription: "Google AI Pro / Antigravity".to_owned(),
             installed: false,
             enabled: true,
+            login: None,
         },
         AcpHarnessEntry {
             id: "cursor".to_owned(),
@@ -93,6 +101,7 @@ pub fn default_harnesses() -> Vec<AcpHarnessEntry> {
             subscription: "Cursor Pro / Ultra / Teams".to_owned(),
             installed: false,
             enabled: true,
+            login: None,
         },
         AcpHarnessEntry {
             id: "kiro".to_owned(),
@@ -100,6 +109,7 @@ pub fn default_harnesses() -> Vec<AcpHarnessEntry> {
             subscription: "AWS Kiro Pro / Pro+ / Power".to_owned(),
             installed: false,
             enabled: true,
+            login: None,
         },
         AcpHarnessEntry {
             id: "junie".to_owned(),
@@ -107,6 +117,7 @@ pub fn default_harnesses() -> Vec<AcpHarnessEntry> {
             subscription: "JetBrains AI Pro / Ultimate".to_owned(),
             installed: false,
             enabled: true,
+            login: None,
         },
     ]
 }
@@ -165,8 +176,11 @@ pub fn card_for<H: SettingsHost + 'static>(
         if idx > 0 {
             list = list.child(rule(1.0, p.border_muted));
         }
-        let status_label = if item.installed { "Installed" } else { "Not found" };
-        let status_color = if item.installed { p.success } else { p.muted };
+        let (status_label, status_color) = match (&item.login, item.installed) {
+            (Some(login), true) => (format!("Log in with {login}"), p.warning),
+            (None, true) => ("Installed".to_owned(), p.success),
+            (_, false) => ("Not found".to_owned(), p.muted),
+        };
 
         let srv_key = srv.key.clone();
         let harness_id = item.id.clone();
@@ -252,6 +266,36 @@ pub fn card_for<H: SettingsHost + 'static>(
         )
         .child(row().gap(6.0).child(core_btn).child(all_btn));
 
+    let key_approve = srv.key.clone();
+    let next_approve = !state.auto_approve;
+    let approve_switch = Switch::new(state.auto_approve)
+        .web()
+        .label("Allow every permission prompt")
+        .hide_label()
+        .on_toggle_tx(move |s: &mut H, tx: &mut Tx| s.set_acp_auto_approve(&key_approve, next_approve, tx))
+        .build(k);
+    let approve_row = row()
+        .key(format!("settings-acp-auto-approve-{slug}"))
+        .w_full()
+        .pt(8.0)
+        .center_y()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Allow every permission prompt").font(NAME).color(p.text))
+                .child(
+                    text("External agents run commands and edit files without asking you first. Anything your permission rules deny stays blocked.")
+                        .font(LINE)
+                        .color(p.faint)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+        .child(approve_switch);
+
     let mut card = col()
         .key(format!("settings-acp-harnesses-card-{slug}"))
         .w_full()
@@ -267,5 +311,5 @@ pub fn card_for<H: SettingsHost + 'static>(
         card = card.child(text(err.clone()).font(LINE).color(p.danger).wrap().w_full());
     }
 
-    card.child(list).child(rule(1.0, p.border_muted)).child(browser_row)
+    card.child(list).child(rule(1.0, p.border_muted)).child(browser_row).child(rule(1.0, p.border_muted)).child(approve_row)
 }

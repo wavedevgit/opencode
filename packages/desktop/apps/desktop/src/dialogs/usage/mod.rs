@@ -409,6 +409,7 @@ impl Feature<App> for UsageFeature {
                 crate::commands::order::USAGE_VIEW,
                 |s, tx| open(s, tx),
             )
+            .describe(opencode_i18n::key!("command.usage.view.description"))
             .slash("usage"),
         );
         builder.register_overlay(

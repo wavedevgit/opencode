@@ -91,6 +91,16 @@ fn manual_rows(s: &mut App, time: bool, project: bool, server: bool) {
     (nav.show_time, nav.show_project, nav.show_server) = (time, project, server);
 }
 
+/// Gives the first sessions external agents, each its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agents(s: &mut App) {
+    let agents = ["claude-code", "agy", "cursor", "kiro", "junie"];
+    let mut infos = s.sessions.iter_mut().filter(|i| i.parent.is_none());
+    for (agent, info) in agents.into_iter().zip(&mut infos) {
+        info.model = Some(std::sync::Arc::new(opencode_kit::model::ModelRef { id: "opus".into(), provider: agent.into(), variant: String::new() }));
+    }
+}
+
 /// The Sidebar sorted by Manual and grouped by project, one line a row.
 #[cfg(not(target_arch = "wasm32"))]
 fn manual_grouped(s: &mut App) {
@@ -288,6 +298,16 @@ rune_register::register!(SCENE_LIST: Scene = [
         manual_rows(s, true, true, false);
         pin_two(s);
     }),
+    ("sidebar-agents", |s| { sidebar_rows(s, false, false, false); with_agents(s) }),
+    ("sidebar-cards", |s| {
+        sidebar_rows(s, true, false, false);
+        s.settings.new_navigation.group_by = crate::settings::new_navigation::GroupBy::Project;
+        with_agents(s);
+        pin_two(s);
+    }),
+    ("sidebar-agents-project", |s| { sidebar_rows(s, true, true, false); with_agents(s) }),
+    ("sidebar-agents-manual", |s| { manual_grouped(s); s.settings.new_navigation.show_time = true; with_agents(s) }),
+    ("tabs-agents", |s| { busy_scene(s); with_agents(s) }),
     ("sidebar-hidden", |s| sidebar_hidden(s, false)),
     ("sidebar-hidden-open", |s| sidebar_hidden(s, true)),
     ("sidebar-manual", |s| {

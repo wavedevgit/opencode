@@ -41,7 +41,7 @@ pub const SLOT_H: f32 = ROW_H + REACH * 2.0;
 /// A header's height: matches `view::sidebar::section_head::H` (asserted in `opencode-desktop`).
 pub const HEAD_H: f32 = 28.0;
 /// Two-line session row pill height: matches `shell::navigation::row::TWO_LINE_H` (asserted in `opencode-desktop`).
-pub const TWO_LINE_H: f32 = 47.0;
+pub const TWO_LINE_H: f32 = 53.0;
 pub const SECTION_GAP: f32 = 18.0;
 
 /// Settled section framing, shared by the view, overlay drag preview, and hit-testing

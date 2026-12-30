@@ -233,7 +233,7 @@ impl PickerHost for App {
     }
     fn picker_view_usage(&mut self, tx: &mut Tx) {
         self.close_picker(false);
-        crate::plugin_host::run_command(self, "usage.view", tx);
+        self.run_command("usage.view", tx);
     }
     fn picker_now_ms(&self) -> i64 {
         self.now_minute_ms()

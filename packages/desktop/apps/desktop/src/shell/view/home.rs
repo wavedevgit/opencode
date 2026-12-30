@@ -7,6 +7,7 @@ pub(crate) mod fold;
 pub(crate) mod browse;
 pub(crate) mod list;
 pub(crate) mod projects;
+mod layout_choice;
 mod row;
 mod search;
 mod servers;
@@ -150,6 +151,12 @@ pub(super) fn shared_stamp(s: &App, p: &Pal) -> u64 {
     h.finish()
 }
 
+/// What Home remembers between runs: its dismissed hint and its answered question.
+pub(crate) fn register(b: &mut opencode_kernel::KernelBuilder<App>) {
+    b.register_slot(&tip::PROVIDER_TIP);
+    b.register_slot(&layout_choice::LAYOUT_CHOICE);
+}
+
 /// Keep connection recovery available when an empty window cannot start a session.
 pub(crate) fn connection_required(s: &App) -> bool {
     crate::launch::offline(s)
@@ -279,7 +286,8 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
 
     // `sticky top-0 bg-base pb-1 pt-6 md:pb-3 md:pt-12`.
     let mut header = col().key("home-sessions-header").w_full().pt(tier.pick(24.0, 48.0)).pb(tier.pick(4.0, 12.0)).fill(p.bg_base).sticky_top(0.0);
-    let home_main = crate::plugin_host::home_main_slots(s, p);
+    let mut home_main = crate::plugin_host::home_main_slots(s, p);
+    home_main.extend(layout_choice::layout_choice(s, p));
     let show_new_btn = !groups.is_empty() && can_create;
     header = header.child(search::field(s, p, selected, width, window_h, tier == Tier::Narrow, scoped));
     if show_new_btn && home_main.is_empty() {

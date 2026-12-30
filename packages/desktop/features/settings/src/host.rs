@@ -296,6 +296,7 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         _tx: &mut Tx,
     ) {
     }
+    fn set_acp_auto_approve(&mut self, _server: &ServerKey, _allow: bool, _tx: &mut Tx) {}
     fn usage_snapshot(&self, _server: &ServerKey) -> crate::pages::usage::UsageSnapshot {
         crate::pages::usage::UsageSnapshot::default()
     }

@@ -30,7 +30,7 @@ named_enum! {
         Project => "project", "navigation.setting.groupBy.project",
         Server => "server", "navigation.setting.groupBy.server",
         Date => "date", "navigation.setting.groupBy.date",
-    } default None
+    } default Project
 }
 
 impl GroupBy {
@@ -53,7 +53,7 @@ named_enum! {
     ManualGroupBy {
         None => "none", "rune.navigation.manualGroupBy.none",
         Project => "project", "navigation.setting.groupBy.project",
-    } default None
+    } default Project
 }
 
 named_enum! {
@@ -139,13 +139,13 @@ impl Default for NavigationSettings {
         Self {
             mode: NavMode::Tabs,
             sidebar_sort: SidebarSort::Recent,
-            group_by: GroupBy::None,
-            manual_group_by: ManualGroupBy::None,
+            group_by: GroupBy::Project,
+            manual_group_by: ManualGroupBy::Project,
             row_details: RowDetails::Compact,
             row_layout: None,
             show_project: false,
             show_server: false,
-            show_time: false,
+            show_time: true,
             show_count: true,
             row_actions: Vec::new(),
             hide_action: HideAction::Ask,

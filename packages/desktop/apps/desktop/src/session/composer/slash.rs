@@ -300,9 +300,7 @@ impl SlashHost for App {
     }
 
     fn run_builtin_command(&mut self, id: &str, tx: &mut Tx) {
-        if !crate::plugin_host::run_command(self, id, tx) {
-            self.run_command(id, tx);
-        }
+        self.run_command(id, tx);
     }
 
     fn run_slash_command(&mut self, id: &str, args: &str, tx: &mut Tx) {

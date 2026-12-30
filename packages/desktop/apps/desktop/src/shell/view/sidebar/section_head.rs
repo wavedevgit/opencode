@@ -9,6 +9,8 @@ use super::*;
 pub(crate) const LABEL: TextStyle = UI;
 pub(crate) const H: f32 = 28.0;
 pub(crate) const RADIUS: f32 = 6.0;
+/// A session's card.
+pub(crate) const CARD_RADIUS: f32 = 8.0;
 /// Whitespace separating global nav actions from `Sessions` (wider than `GROUP_GAP`).
 pub(crate) const NAV_GAP: f32 = 20.0;
 /// Space below `list_header` (`Sessions` / `Projects`), matching `ROW_GAP` and Recent's
@@ -21,19 +23,23 @@ pub(crate) const GROUP_GAP: f32 = 18.0;
 pub(crate) const GROUP_BODY_GAP: f32 = 3.0;
 /// The label's start, on the rows' own.
 pub(crate) const PAD_START: f32 = 8.0;
-/// Indent for rows nested under a leading-icon group header (project/server): aligns row text
-/// (`24 + 8 = 32 pt`) with the header's label (`8 + 16 + 4 + 4 = 32 pt`) clear of the guide rail.
-pub(crate) const GROUP_INDENT: f32 = 24.0;
 pub(crate) const GAP: f32 = 4.0;
 /// How wide text in the sidebar fades out where it doesn't fit (side tabs' titles), instead of an ellipsis.
 pub(crate) const FADE: f32 = 16.0;
 const COUNT: TextStyle = TextStyle::new(10.0, 440.0).lh(10.0);
 const COUNT_H: f32 = 14.0;
 
-/// Session row font: uniform `UI` (`13 pt / 440`) across active and inactive rows so selecting
-/// a session never changes glyph widths or shifts text.
+/// A session's title, a point larger than the sidebar's other names. The same across active and
+/// inactive rows, so selecting a session never changes glyph widths or shifts text.
 pub(crate) fn row_font(_p: &Pal, _active: bool) -> TextStyle {
-    UI
+    TextStyle::new(14.0, 460.0).lh(16.0)
+}
+
+/// Whether a project's group is folded, right after its name.
+pub(crate) fn fold_mark(p: &Pal, collapsed: bool) -> El {
+    el().key("fold").size(14.0, 14.0).center().a11y_hidden().child(
+        icon(&ic::CHEVRON_DOWN, 12.0).color(p.icon_muted).icon_rotation(if collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 }).mirror_in_rtl(),
+    )
 }
 
 /// Strictly two resting session inks: `p.muted` for inactive rows (idle, working, unread),

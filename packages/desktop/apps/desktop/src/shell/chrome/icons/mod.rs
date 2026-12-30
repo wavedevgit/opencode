@@ -10,6 +10,9 @@ use crate::palette::Pal;
 #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 mod stories;
 
+mod agent;
+pub use agent::{Agent, agent_of, harness_label, harness_of, with_agent};
+
 pub fn palette(p: &Pal) -> Palette {
     Palette {
         dark: p.dark,

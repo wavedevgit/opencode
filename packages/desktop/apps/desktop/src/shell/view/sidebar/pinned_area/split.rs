@@ -333,6 +333,12 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
             Some(TabItemStatus::Failed) if !d.active => Some(status_dot(p, Dot::Failed, DOT)),
             _ => None,
         };
+        // The word goes with a status mark, so not with the muted bell.
+        let said = d.status.filter(|st| match st {
+            TabItemStatus::Busy => true,
+            TabItemStatus::Attention => !d.muted,
+            _ => !d.muted && !d.active,
+        });
         let highlighted = d.active || multi_selected;
         let ink = super::super::section_head::row_ink(p, highlighted);
         let title = match editing { Some(field) => PinTitle::Edit(field), None => PinTitle::Text(&d.title, ink) };
@@ -381,7 +387,7 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
         let pin_actions = drag_uid.as_deref().filter(|_| !ctx.actions.is_empty()).map(|uid| PinActions {
             server: &r.server, id: &r.session_id, uid, unread: d.status == Some(TabItemStatus::Unread), actions: ctx.actions, always_show: marked || ctx.hover_none, hover_none: ctx.hover_none,
         });
-        let item = details.lay_out(p, item, title, draft, mark, highlighted, pin_actions.as_ref());
+        let item = details.lay_out(p, item, title, draft, mark, said, highlighted, pin_actions.as_ref());
         match drag_uid {
             Some(uid) => pin_drag::attach_area(item, uid, drag_offset, drag_lifted),
             None => item,
@@ -428,7 +434,8 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], show_hin
     let avatar = if d.status == Some(TabItemStatus::Busy) && !show_hints {
         session_view::style::tab_busy_glyph(&crate::palette::kit(p), 14.0)
     } else {
-        crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, show_hints)
+        let badge = crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, show_hints);
+        crate::icons::with_agent(p, badge, crate::icons::agent_of(s, &r.server, &r.session_id))
     };
     let dot = match d.status {
         Some(TabItemStatus::Attention) => Some(Dot::Attention),

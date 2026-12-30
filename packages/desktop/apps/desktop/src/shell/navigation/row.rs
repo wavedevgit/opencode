@@ -7,7 +7,7 @@ use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
 use opencode_ui::tab::TabExt;
 use opencode_ui::virtual_key::{format_u64, with_prefixed_key, with_stack_key_parts};
-use rune::{Color, El, GrowthSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, GrowthSpec, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
 use super::row_actions::{ArchiveAction, ROW_END_PAD, STATUS_OVERHANG, actions_clear, inline_actions, open_session_menu, visible_action_count};
@@ -23,9 +23,9 @@ mod items;
 mod nesting;
 mod pinned;
 
-pub(crate) use design::{Design, LINE_GAP, Shown, TWO_LINE_H, slot_age_el, slot_age_width};
+pub(crate) use design::{Design, LINE_GAP, PAD_Y, Shown, TITLE_LANE_H, TWO_LINE_H, word_width, status_word, status_word_el};
 pub(crate) use pinned::{PinActions, PinDetails, PinTitle};
-use items::{SUB_META, session_project, status_mark};
+use items::{SUB_META, session_project, status_mark, word_status};
 use nesting::{Nesting, guides, nesting_of, row_start, stem};
 
 /// Side tabs' rows sit 3 pt apart (`SLOT_H`, `sections/model.rs`); Recent's match.
@@ -276,6 +276,7 @@ fn render_session_row(
     let project_key = project_ref
         .as_deref()
         .map(|pr| (pr.id.as_str(), pr.name.as_str(), pr.directory.as_str(), pr.icon.source(&pr.id), pr.icon.color.as_str()));
+    let harness = crate::icons::harness_of(s, &info.server, &info.id);
     let server_label = design.shows_server().then(|| items::server_name(s, servers, &info.server));
     // Read `PIN_DRAG` outside the row's `rune::memo` so the sidebar region subscribes to it; the
     // row's drag offset and lifted flag join `row_ver` so only rows whose place changes rebuild.
@@ -302,7 +303,7 @@ fn render_session_row(
             (sr.status, sr.depth, sr.subagents, sr.pinned, selected, sr.archived, sr.hidden_until_reply, ArchiveAction::for_row(sr)),
             (drag_offset.to_bits(), drag_lifted),
             (pos, size, under_project, under_server, marked, muted, has_draft, multi_selected, heard),
-            (design, actions, server_label.as_deref(), age),
+            (design, actions, server_label.as_deref(), age, harness),
         )
             .hash(&mut h);
         h.finish()
@@ -337,20 +338,18 @@ fn render_session_row(
             };
             // A draft takes the status column when there's no mark, as side tabs' rows do.
             let draft_beside = has_draft && mark.is_some();
-            // Time alone on row: with nothing in the status column the age takes it, right-aligned
-            // to its end and as wide as it reads, so the title stops before whichever is there.
             let age_label = age.map(AgeBucket::format);
-            let slot_age = design.slot_age(age_label.as_deref(), mark.is_some() || has_draft);
-            let slot_w = slot_age.map_or(16.0, |a| slot_age_width(a).max(16.0));
+            let word = word_status(sr.status).and_then(|st| status_word(p, st));
+            let word_w = word.map_or(0.0, |(word, _)| word_width(word) + 6.0);
             // An empty status column takes no room, so an idle title fades out at the row's end
             // instead of a blank column's width before it, as pinned rows do (`row/pinned.rs`).
-            let status_empty = slot_age.is_none() && mark.is_none() && !has_draft;
-            let trail = if status_empty { 0.0 } else { slot_w + 6.0 + if draft_beside { 22.0 } else { 0.0 } };
+            let status_empty = mark.is_none() && !has_draft;
+            let trail = if status_empty { 0.0 } else { word_w + 16.0 + 6.0 + if draft_beside { 22.0 } else { 0.0 } };
             let always_show_actions = act_count > 0 && (marked || hover_none);
             let hover_actions = act_count > 0 && !always_show_actions;
             // On touch (`hover_none`), inline actions stay visible; keep the status mark beside them
             // instead of hiding it, since inactive titles share `p.muted`.
-            let keep_status = hover_none && act_count > 0 && (mark.is_some() || slot_age.is_some());
+            let keep_status = hover_none && act_count > 0 && mark.is_some();
             let actions_span = if keep_status { actions_clear(act_count) - STATUS_OVERHANG } else { 0.0 };
             let end_clear = if keep_status {
                 0.0
@@ -407,14 +406,12 @@ fn render_session_row(
                         .gap(6.0)
                         .center_y()
                         .children((draft_beside && !keep_status).then(|| el().key("nav-row-draft").size(16.0, 16.0).center().child(crate::view::sidebar::pins::draft_mark(p))))
-                        .child(match slot_age {
-                            Some(a) => slot_age_el(a, 16.0, meta).key("nav-row-status"),
-                            None => el().key("nav-row-status").size(16.0, 16.0).center().children(match mark {
-                                Some(mark) => Some(mark),
-                                None if has_draft => Some(crate::view::sidebar::pins::draft_mark(p)),
-                                None => None,
-                            }),
-                        });
+                        .children(word.map(status_word_el))
+                        .child(el().key("nav-row-status").size(16.0, 16.0).center().children(match mark {
+                            Some(mark) => Some(mark),
+                            None if has_draft => Some(crate::view::sidebar::pins::draft_mark(p)),
+                            None => None,
+                        }));
                     match () {
                         _ if keep_status => trail.mr(actions_span),
                         _ if always_show_actions => trail.opacity(0.0),
@@ -423,7 +420,7 @@ fn render_session_row(
                     }
                 }))
                 .children(inline);
-            let line2 = design.second_line(p, &info.project_name, server_label.as_deref(), age_label.as_deref(), meta);
+            let line2 = design.second_line(p, &info.project_name, server_label.as_deref(), age_label.as_deref(), harness, meta);
             let hidden = sr.hidden_until_reply.then(|| fade(text(t!("navigation.archived.hidden")).font(SUB_META).color(p.faint), SUB_META));
             let stack = col().grow(1.0).shrink().min_w(0.0).gap(design.line_gap()).child(line1).children(line2).children(hidden);
             let leading = tile.then(|| {
@@ -443,13 +440,13 @@ fn render_session_row(
                 .min_h(h)
                 .pl(row_start(nesting, sr.depth))
                 .pr(end_pad)
-                .pt(if stacked { 6.0 } else { 0.0 })
+                .pt(if stacked { PAD_Y } else { 0.0 })
                 .pb(if stacked { design.pad_bottom() } else { 0.0 })
                 .gap(design.gap());
             // Two-line rows hang their tile, time and status from the first line.
             let row_el = if stacked { row_el.items_start() } else { row_el.center_y() };
             let row_el = row_el
-                .radius(6.0)
+                .radius(section_head::CARD_RADIUS)
                 .focus_inset(p)
                 .hover_group_focus()
                 .fill(if highlighted || marked { p.pressed } else { Color::TRANSPARENT })
@@ -525,9 +522,9 @@ fn render_session_row(
     let stem_top = match nesting {
         _ if !has_child_next => None,
         // The 16 pt tile, centred on a single-line row or on a stacked row's first line.
-        Nesting::Compact => Some(if stacked { 6.0 } else { (h - 16.0) * 0.5 } + 16.0 + 2.0),
+        Nesting::Compact => Some(if stacked { PAD_Y } else { (h - 16.0) * 0.5 } + 16.0 + 2.0),
         // The 14 pt tile at the start of the second line.
-        Nesting::Named => Some(6.0 + 16.0 + design.line_gap() + 1.0 + 14.0 + 2.0),
+        Nesting::Named => Some(PAD_Y + 16.0 + design.line_gap() + 1.0 + 14.0 + 2.0),
         Nesting::Iconless => None,
     };
 
@@ -537,7 +534,7 @@ fn render_session_row(
     let next = sr.more.first().map(|m| m.depth).or(next_depth).unwrap_or(0);
     el().w_full()
         .child(row_el)
-        .children(guides(p, nesting, sr.depth, next, if stacked { 8.0 } else { 6.0 }))
+        .children(guides(p, nesting, sr.depth, next, if stacked { PAD_Y + 2.0 } else { 6.0 }))
         .children(stem_top.map(|top| stem(p, nesting, sr.depth, top)))
 }
 /// A pinned row reorders by dragging (`pin_drag.rs`): it reports where it lays out, follows the

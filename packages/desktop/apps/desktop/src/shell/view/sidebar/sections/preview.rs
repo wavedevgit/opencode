@@ -78,16 +78,14 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
     let nav_order = s.nav_order();
     let show_hints = crate::tab_hints::shown(s);
     let mut cards = Vec::new();
-    let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
-    // A tab's card across the list: as wide as its row, indented in a project's group. The list hides
+    // A tab's card across the list: as wide as its row. The list hides
     // the row in one frame and shows it again in one, so its card can't fade (every element's default):
     // nothing would be drawn in its place meanwhile.
-    let tab_card = |uid: &str, bare: bool| {
-        let indent = if bare { super::super::section_head::GROUP_INDENT } else { 0.0 };
+    let tab_card = |uid: &str| {
         with_prefixed_key("sec-preview-tab-", uid, |k| el().key(k))
-            .absolute(if rtl { x } else { x + indent }, 0.0)
+            .absolute(x, 0.0)
             .unmirrored()
-            .w((items_w - indent).max(0.0))
+            .w(items_w)
             .motion(super::GLIDE)
             .mount_whole()
             .transition(rune::Transition::none())
@@ -106,7 +104,7 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
                     let pos = before.tab(u);
                     let card = super::row::preview_tab(s, p, tab, &nav_order, show_hints, Look::Still, false, None, bare);
                     cards.push(
-                        tab_card(u, bare)
+                        tab_card(u)
                             .h(pos.map_or(super::ROW_H, |r| r.pill[1] - r.pill[0]))
                             .opacity(0.0)
                             .opacity_motion(Spring::NONE)
@@ -120,7 +118,7 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
             if let Some(tab) = s.tab(lead) {
                 let card = super::row::preview_tab(s, p, tab, &nav_order, show_hints, Look::Held, true, count, bare);
                 cards.push(
-                    tab_card(lead, bare)
+                    tab_card(lead)
                         .h(lead_pos.pill[1] - lead_pos.pill[0])
                         .opacity(1.0)
                         .opacity_motion(Spring::NONE)
@@ -163,7 +161,7 @@ pub(crate) fn overlay(s: &App, cx: &mut Cx<App>) -> Vec<El> {
                         let bare = bare(&shown, u);
                         let look = if u == lead { Look::Held } else { Look::Still };
                         let card = super::row::preview_tab(s, p, tab, &nav_order, show_hints, look, false, None, bare);
-                        let wrap = tab_card(u, bare)
+                        let wrap = tab_card(u)
                             .h(pos.pill[1] - pos.pill[0])
                             .opacity(1.0)
                             .opacity_motion(Spring::NONE)
@@ -251,7 +249,7 @@ fn section_card(
                     .child(super::row::preview_tab(s, p, tab, nav_order, show_hints, Look::Still, false, None, grouped)),
             )
         });
-        block = block.child(super::rows_column(super::REACH, grouped.then_some(p.border_muted)).key("rows").children(rows));
+        block = block.child(col().w_full().pt(super::REACH).key("rows").children(rows));
     }
     if lifted {
         block = block.elevate(p.floating);

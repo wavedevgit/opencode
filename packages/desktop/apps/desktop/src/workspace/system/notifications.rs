@@ -440,6 +440,10 @@ impl NotificationsHost for App {
 }
 
 fn event_impl(app: &mut App, e: &crate::events::StreamEvent, sid: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if e.ty == "session.execution.failed" {
+        crate::dialogs::enhancements::acp_harnesses::run_failed(app, sid, &e.data["error"]);
+    }
     let _posted = opencode_feature_notifications::notify_event(
         app, &e.ty, &e.data, sid, e.done.running_child,
         &mut |want| crate::events::StreamEvent::take(&e.notice, want),

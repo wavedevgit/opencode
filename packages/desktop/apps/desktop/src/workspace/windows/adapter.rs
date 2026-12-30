@@ -626,6 +626,8 @@ impl App {
     /// Finalizes registry, reopen archiving, and frame persistence when the window closes.
     pub(crate) fn window_closed(&mut self) {
         ensure_env();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.return_tabs();
         persistence::window_closed(self);
     }
 

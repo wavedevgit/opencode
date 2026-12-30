@@ -2,16 +2,25 @@
 //! Server), as picked from the sidebar row permutations review.
 
 use opencode_feature_settings::new_navigation::NavigationSettings;
+use opencode_i18n::t;
 use opencode_ui::metrics_cache::StampCache;
 use opencode_ui::palette::Pal;
 use rune::{Color, El, TextStyle, row, text};
 
 use super::items::SUB_META;
 use crate::view::sidebar::section_head::fade;
+use crate::icons::{Agent, harness_label};
+use rune_kit::shell::TabItemStatus;
 
 /// The gap between a two-line row's lines: 3 pt more than the review's mocks, so the lines read apart.
 pub(crate) const LINE_GAP: f32 = 3.0;
-pub(crate) const TWO_LINE_H: f32 = 6.0 + 16.0 + LINE_GAP + 16.0 + 6.0;
+/// The room above a card's title and below its last line.
+pub(crate) const PAD_Y: f32 = 9.0;
+pub(crate) const TWO_LINE_H: f32 = PAD_Y + 16.0 + LINE_GAP + 16.0 + PAD_Y;
+/// A 28 pt lane centred on the card's title, which what is pinned to its first line is centred in.
+pub(crate) const TITLE_LANE_H: f32 = PAD_Y + 16.0 + PAD_Y;
+/// The harness's name.
+const HARNESS: TextStyle = TextStyle::new(11.5, 520.0).lh(16.0);
 const TIME: TextStyle = SUB_META.features("'tnum' 1");
 /// About 44% of a row's second line at the sidebar's usual width, so a host keeps its name beside a long project.
 const HOST_MAX: f32 = 112.0;
@@ -32,9 +41,11 @@ impl Shown {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Design {
-    /// Project tile, title, status.
+    /// A draft: its pencil and title, on one line.
+    Draft,
+    /// Project tile, title, status; the harness below, as in every design from here on.
     Plain,
-    /// Project tile, title, and at its end the status, or the age when there's none.
+    /// Project tile, title, status; the age at the second line's end.
     Time,
     /// Title, status; the project below.
     Project,
@@ -65,15 +76,10 @@ impl Design {
         }
     }
 
-    /// Whatever Show on row adds goes on a second line, so the title's line keeps only the status;
-    /// the age alone stays on the title's line, in the status's slot.
+    /// A session's card has its harness on a second line, with whatever Show on row adds, so the
+    /// title's line keeps only the status.
     pub(crate) fn two_line(self) -> bool {
-        !matches!(self, Self::Plain | Self::Time)
-    }
-
-    /// The age to show in the end slot, which it takes only when there's no status in it.
-    pub(crate) fn slot_age(self, age: Option<&str>, has_status: bool) -> Option<&str> {
-        age.filter(|_| self == Self::Time && !has_status)
+        self != Self::Draft
     }
 
     pub(crate) fn height(self) -> f32 {
@@ -102,26 +108,23 @@ impl Design {
     }
 
     pub(super) fn pad_bottom(self) -> f32 {
-        6.0
+        PAD_Y
     }
 
     pub(super) fn gap(self) -> f32 {
         8.0
     }
 
-    /// The row's second line, left-aligned: "server / project" (or whichever is shown), with the
-    /// age at the line's end beside them, or alone at its start.
-    pub(crate) fn second_line(self, p: &Pal, project: &str, server: Option<&str>, age: Option<&str>, meta: Color) -> Option<El> {
+    /// The card's second line: its harness, then "server / project" (or whichever is shown), with
+    /// the age at the line's end beside them.
+    pub(crate) fn second_line(self, p: &Pal, project: &str, server: Option<&str>, age: Option<&str>, harness: Option<Agent>, meta: Color) -> Option<El> {
         if !self.two_line() {
             return None;
         }
         let server = server.filter(|_| self.shows_server());
         let project = self.shows_project().then_some(project);
         let age = age.filter(|_| self.shows_time()).map(|a| text(a).key("time").font(TIME).color(meta));
-        let line = row().key("line2").w_full().h(16.0).gap(8.0).center_y();
-        if server.is_none() && project.is_none() {
-            return Some(line.children(age));
-        }
+        let has_place = server.is_some() || project.is_some();
         let place = row()
             .key("where")
             .grow(1.0)
@@ -129,21 +132,32 @@ impl Design {
             .min_w(0.0)
             .gap(5.0)
             .center_y()
+            .children((harness.is_some() && has_place).then(|| text("\u{b7}").font(SUB_META).color(p.icon_faint)))
             .children(server.map(|name| {
                 let name = meta_text(name, meta);
                 if project.is_some() { name.max_w(HOST_MAX) } else { name }
             }))
             .children((server.is_some() && project.is_some()).then(|| text("/").font(SUB_META).color(p.icon_faint)))
             .children(project.map(|name| meta_text(name, meta)));
-        Some(line.child(place).children(age))
+        let line = row().key("line2").w_full().h(16.0).gap(5.0).center_y();
+        Some(line.children(harness.map(|h| harness_label(p, h, HARNESS))).child(place).children(age))
     }
 }
 
-/// The age in a row's end slot: as wide as the slot (`slot_w`) or the age, whichever is wider,
-/// and right-aligned, so it ends where the slot does.
-pub(crate) fn slot_age_el(age: &str, slot_w: f32, color: Color) -> El {
-    let w = slot_age_width(age).max(slot_w);
-    row().key("age").w(w).h(16.0).center_y().justify_end().a11y_hidden().child(text(age).font(TIME).color(color))
+/// What a row's status says beside its mark. An idle row says nothing.
+pub(crate) fn status_word(p: &Pal, status: TabItemStatus) -> Option<(&'static str, Color)> {
+    Some(match status {
+        TabItemStatus::Busy => (t!("sidebar.inbox.status.working"), p.muted),
+        TabItemStatus::Attention => (t!("navigation.section.attention"), p.warning),
+        TabItemStatus::Unread => (t!("sidebar.inbox.status.done"), p.text),
+        TabItemStatus::Failed => (t!("navigation.status.failed"), p.danger),
+        TabItemStatus::Saved => return None,
+    })
+}
+
+/// A [`status_word`], as wide as [`word_width`] measures it. The row's own label says it too.
+pub(crate) fn status_word_el((word, color): (&'static str, Color)) -> El {
+    row().key("status-word").w(word_width(word)).h(16.0).center_y().a11y_hidden().child(text(word).font(TIME).color(color))
 }
 
 const AGE_WIDTH_CACHE_CAP: usize = 64;
@@ -164,8 +178,8 @@ pub(crate) fn age_width_cache_bytes() -> usize {
 
 fn measure_age_width(age: &str) -> f32 { rune::text::measure(age, &[], TIME, None).0.ceil() }
 
-/// The age's width in the end slot.
-pub(crate) fn slot_age_width(age: &str) -> f32 {
+/// The width of a status's word.
+pub(crate) fn word_width(age: &str) -> f32 {
     if age.len() > AGE_WIDTH_MAX_BYTES {
         return measure_age_width(age);
     }
